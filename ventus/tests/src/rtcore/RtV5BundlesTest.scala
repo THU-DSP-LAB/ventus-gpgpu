@@ -1,0 +1,117 @@
+/*
+ * Copyright (c) 2026 International Innovation Center of Tsinghua University, Shanghai
+ * Ventus is licensed under Mulan PSL v2.
+ */
+package play.rtcore
+
+import chisel3._
+import chiseltest._
+import org.scalatest.freespec.AnyFreeSpec
+import rtcore._
+
+class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
+  private val widths = RtV5BundleWidths.fromCounts(
+    requestEntryCount = 256,
+    warpCount = 8,
+    boundaryEntryCount = 8,
+    forwardSlotCount = 8
+  )
+
+  "V5 build-local index widths remain parameterized" in {
+    assert(widths == RtV5BundleWidths(8, 3, 3, 3))
+    assert(RtV5BundleWidths.fromCounts(1, 1, 1, 1) == RtV5BundleWidths(1, 1, 1, 1))
+    assert(RtV5BundleWidths.fromCounts(17, 9, 3, 5) == RtV5BundleWidths(5, 4, 2, 3))
+  }
+
+  "V5 fixed encodings remain stable" in {
+    assert(Seq(
+      RtRequestPhase.FreeValue,
+      RtRequestPhase.InitializingValue,
+      RtRequestPhase.ReadyValue,
+      RtRequestPhase.OperandWaitValue,
+      RtRequestPhase.QueuedValue,
+      RtRequestPhase.ExecutingValue,
+      RtRequestPhase.CommitWaitValue,
+      RtRequestPhase.BoundaryWaitValue,
+      RtRequestPhase.PausedForSoftwareValue
+    ) == 0.to(8))
+    assert(Seq(
+      RtTarget.NodeValue,
+      RtTarget.PrimitiveValue,
+      RtTarget.InstanceValue,
+      RtTarget.FrontierControlValue
+    ) == 0.to(3))
+    assert(Seq(
+      RtTransitionKind.NextTargetValue,
+      RtTransitionKind.BoundaryValue,
+      RtTransitionKind.TerminalValue,
+      RtTransitionKind.FaultValue
+    ) == 0.to(3))
+    assert(RtResultKind.FaultValue == 0xf)
+  }
+
+  "V5 bundle widths match fixed fields and selected build widths" in {
+    assert((new RtStackControlFields).getWidth == 16)
+    assert((new RtRequestControlEntry(widths)).getWidth == 74)
+    assert((new RtRequestCommitState(widths)).getWidth == 60)
+    assert((new RtUnitResultHeader(widths)).getWidth == 14)
+    assert((new RtTransitionOfferHeader(widths)).getWidth == 56)
+    assert((new RtProtocolFault(widths)).getWidth == 75)
+  }
+
+  "stack control packs fields into the frozen bit positions" in {
+    test(new RtStackControlPacker) { dut =>
+      dut.io.fields.stackCount.poke(5.U)
+      dut.io.fields.stackTopPtr.poke(3.U)
+      dut.io.fields.crossAs.poke(true.B)
+      dut.io.fields.tlasLost.poke(false.B)
+      dut.io.fields.blasLost.poke(true.B)
+      dut.io.fields.currentEntryValid.poke(true.B)
+      dut.io.fields.currentEntrySlot.poke(4.U)
+      dut.io.fields.reservedZero.poke(0.U)
+
+      val expected = 5 | (3 << 3) | (1 << 6) | (1 << 8) | (1 << 9) | (4 << 10)
+      dut.io.packed.expect(expected.U)
+    }
+  }
+
+  "result and transition encodings reject reserved or misrouted combinations" in {
+    test(new RtResultKindValidator) { dut =>
+      def resultLegal(producer: Int, result: Int): Boolean = producer match {
+        case RtProducerKind.NodeValue => Set(0, 1, 2, 15).contains(result)
+        case RtProducerKind.PrimitiveValue => Set(0, 1, 2, 3, 4, 15).contains(result)
+        case RtProducerKind.InstanceValue => Set(0, 1, 2, 15).contains(result)
+        case RtProducerKind.StackValue => Set(0, 1, 2, 3, 4, 15).contains(result)
+      }
+
+      def offerLegal(producer: Int, result: Int, transition: Int): Boolean =
+        (producer, result, transition) match {
+          case (0, 0, 0 | 2) => true
+          case (0, 1, 0) => true
+          case (0, 15, 3) => true
+          case (1, 0 | 1, 0 | 2) => true
+          case (1, 2, 2) => true
+          case (1, 3 | 4, 1) => true
+          case (1, 15, 3) => true
+          case (2, 0, 0 | 2) => true
+          case (2, 15, 3) => true
+          case (3, 0 | 1 | 2, 0) => true
+          case (3, 3 | 4, 2) => true
+          case (3, 15, 3) => true
+          case _ => false
+        }
+
+      for {
+        producer <- 0 until 4
+        result <- 0 until 16
+        transition <- 0 until 4
+      } {
+        dut.io.producerKind.poke(producer.U)
+        dut.io.resultKind.poke(result.U)
+        dut.io.transitionKind.poke(transition.U)
+        dut.io.resultKindLegal.expect(resultLegal(producer, result).B)
+        dut.io.offerLegal.expect(offerLegal(producer, result, transition).B)
+      }
+    }
+  }
+}
