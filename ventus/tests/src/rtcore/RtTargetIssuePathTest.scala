@@ -34,6 +34,7 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
     for (slot <- 0 until slotCount) {
       dut.io.ownerMayAdvance(slot).poke(true.B)
     }
+    dut.io.stateWrite.ready.poke(false.B)
     dut.io.promote.ready.poke(false.B)
     dut.io.unitIssue.ready.poke(false.B)
     dut.io.faultResult.ready.poke(false.B)
@@ -68,6 +69,12 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.reservedSlotIndex.expect(0.U)
 
       dut.clock.step()
+      dut.io.slotFreeMask.expect("b11".U)
+      dut.io.readyMask.poke("b00000101".U)
+      dut.io.requestReadIndex.expect(2.U)
+
+      dut.io.stateWrite.ready.poke(true.B)
+      dut.clock.step()
       dut.io.readyMask.poke(0.U)
       dut.io.slotStatus(0).state.expect(RtOperationSlotState.ReservedCollecting)
       dut.io.slotStatus(0).ownerRequestIndex.expect(2.U)
@@ -98,6 +105,7 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.stateWrite.valid.expect(true.B)
       dut.io.stateWrite.bits.control.phase.expect(RtRequestPhase.OperandWait)
       dut.io.stateWrite.bits.control.stackControl.expect(stackControl.U)
+      dut.io.stateWrite.ready.poke(true.B)
       dut.clock.step()
       dut.io.readyMask.poke(0.U)
       dut.io.slotStatus(0).privateRequiredMask.expect("b0011".U)

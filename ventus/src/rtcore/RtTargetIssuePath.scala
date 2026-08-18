@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Valid, log2Ceil}
+import chisel3.util.{Decoupled, log2Ceil}
 
 case class RtTargetIssuePathParams(
   entryCount: Int,
@@ -38,13 +38,13 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
     val readyMask = Input(UInt(params.entryCount.W))
     val requestReadIndex = Output(UInt(params.widths.requestIndexBits.W))
     val requestControl = Input(new RtRequestControlEntry(params.widths))
-    val stateWrite = Valid(new RtRequestControlUpdate(params.widths))
+    val stateWrite = Decoupled(new RtRequestControlUpdate(params.widths))
     val reservedSlotIndex = Output(UInt(params.slotIndexBits.W))
-    val progress = Flipped(chisel3.util.Decoupled(new RtOperationSlotArrayProgress(slotParams)))
+    val progress = Flipped(Decoupled(new RtOperationSlotArrayProgress(slotParams)))
     val ownerMayAdvance = Input(Vec(params.slotCount, Bool()))
-    val promote = chisel3.util.Decoupled(new RtOperationSlotArrayPromotion(slotParams))
-    val unitIssue = chisel3.util.Decoupled(new RtOperationSlotArrayOwnerEvent(slotParams))
-    val faultResult = chisel3.util.Decoupled(new RtOperationSlotArrayPromotion(slotParams))
+    val promote = Decoupled(new RtOperationSlotArrayPromotion(slotParams))
+    val unitIssue = Decoupled(new RtOperationSlotArrayOwnerEvent(slotParams))
+    val faultResult = Decoupled(new RtOperationSlotArrayPromotion(slotParams))
     val slotFreeMask = Output(UInt(params.slotCount.W))
     val slotStatus = Output(Vec(params.slotCount, new RtOperationSlotCommon(params.widths)))
   })
@@ -57,11 +57,11 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   requestSelector.io.readyMask := io.readyMask
   io.requestReadIndex := requestSelector.io.issue.bits
 
-  slots.io.reserve.valid := requestSelector.io.issue.valid
+  slots.io.reserve.valid := requestSelector.io.issue.valid && io.stateWrite.ready
   slots.io.reserve.bits.ownerRequestIndex := requestSelector.io.issue.bits
   slots.io.reserve.bits.privateRequiredMask := params.privateRequiredMask.U(4.W)
   slots.io.reserve.bits.globalRequiredMask := params.globalRequiredMask.U(4.W)
-  requestSelector.io.issue.ready := slots.io.reserve.ready
+  requestSelector.io.issue.ready := slots.io.reserve.ready && io.stateWrite.ready
 
   val oldStack = RtStackControl.unpack(io.requestControl.stackControl)
   val nextStack = Wire(new RtStackControlFields)
@@ -83,7 +83,7 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   nextControl.phase := RtRequestPhase.OperandWait
   nextControl.stackControl := RtStackControl.pack(nextStack)
 
-  io.stateWrite.valid := slots.io.reserve.fire
+  io.stateWrite.valid := requestSelector.io.issue.valid && slots.io.reserve.ready
   io.stateWrite.bits.requestControlIndex := requestSelector.io.issue.bits
   io.stateWrite.bits.control := nextControl
   io.reservedSlotIndex := slots.io.reservedSlotIndex
