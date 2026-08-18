@@ -101,22 +101,28 @@ class RtRoundRobinSelector(entryCount: Int, requestIndexBits: Int) extends Modul
   })
 
   private val nextStart = RegInit(0.U(requestIndexBits.W))
-  private val selected = Wire(UInt(requestIndexBits.W))
+  private val selectedFromMask = Wire(UInt(requestIndexBits.W))
+  private val holding = RegInit(false.B)
+  private val heldIndex = Reg(UInt(requestIndexBits.W))
 
   if (entryCount == 1) {
-    selected := 0.U
+    selectedFromMask := 0.U
   } else {
     val rotated = (Cat(io.readyMask, io.readyMask) >> nextStart)(entryCount - 1, 0)
     val offset = PriorityEncoder(rotated)
     val unwrapped = Wire(UInt((requestIndexBits + 1).W))
     unwrapped := nextStart +& offset
-    selected := Mux(unwrapped >= entryCount.U, unwrapped - entryCount.U, unwrapped)
+    selectedFromMask := Mux(unwrapped >= entryCount.U, unwrapped - entryCount.U, unwrapped)
   }
 
-  io.issue.valid := io.readyMask.orR
-  io.issue.bits := selected
+  io.issue.valid := holding || io.readyMask.orR
+  io.issue.bits := Mux(holding, heldIndex, selectedFromMask)
 
   when(io.issue.fire) {
-    nextStart := Mux(selected === (entryCount - 1).U, 0.U, selected + 1.U)
+    holding := false.B
+    nextStart := Mux(io.issue.bits === (entryCount - 1).U, 0.U, io.issue.bits + 1.U)
+  }.elsewhen(io.issue.valid && !io.issue.ready && !holding) {
+    holding := true.B
+    heldIndex := selectedFromMask
   }
 }

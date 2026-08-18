@@ -126,7 +126,10 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.issue.ready.poke(false.B)
       dut.io.issue.valid.expect(true.B)
       dut.io.issue.bits.expect(1.U)
-      dut.clock.step(3)
+      dut.clock.step()
+
+      dut.io.readyMask.poke("b00101011".U)
+      dut.clock.step(2)
       dut.io.issue.bits.expect(1.U)
 
       dut.io.issue.ready.poke(true.B)
@@ -135,7 +138,7 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step()
       dut.io.issue.bits.expect(5.U)
       dut.clock.step()
-      dut.io.issue.bits.expect(1.U)
+      dut.io.issue.bits.expect(0.U)
 
       dut.io.readyMask.poke(0.U)
       dut.io.issue.valid.expect(false.B)
