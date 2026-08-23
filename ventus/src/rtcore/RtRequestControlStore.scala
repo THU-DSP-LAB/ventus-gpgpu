@@ -35,6 +35,8 @@ class RtRequestControlStoreWrite(params: RtRequestControlStoreParams) extends Bu
 class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module {
   val io = IO(new Bundle {
     val write = Flipped(Valid(new RtRequestControlStoreWrite(params)))
+    val bankWrite = Flipped(Vec(params.bankCount,
+      Valid(new RtRequestControlStoreWrite(params))))
     val readIndex = Input(Vec(params.readPortCount, UInt(params.widths.requestIndexBits.W)))
     val controlRead = Output(Vec(params.readPortCount, new RtRequestControlEntry(params.widths)))
     val commitStateRead = Output(Vec(params.readPortCount, new RtRequestCommitState(params.widths)))
@@ -112,43 +114,70 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
       "RT request cannot be both free and target-ready")
   }
 
-  when(io.write.valid) {
-    val writeIndex = io.write.bits.requestControlIndex
+  private def validateWrite(write: Valid[RtRequestControlStoreWrite]): Unit = {
+    val writeIndex = write.bits.requestControlIndex
+    val stack = RtStackControl.unpack(write.bits.control.stackControl)
+
+    when(write.valid) {
+      assert(writeIndex < params.entryCount.U, "RT request-control write index is out of range")
+      assert(RtRequestPhase.isLegal(write.bits.control.phase), "RT request phase is reserved")
+      assert(stack.reservedZero === 0.U, "RT stack-control reserved bits must remain zero")
+      assert(stack.stackCount <= 6.U, "RT stack count exceeds the six-slot frontier")
+      when(stack.stackCount =/= 0.U) {
+        assert(stack.stackTopPtr < 6.U, "RT stack top points outside the six-slot frontier")
+      }
+      when(stack.currentEntryValid) {
+        assert(stack.currentEntrySlot < 6.U, "RT current entry points outside the six-slot frontier")
+      }
+    }
+  }
+
+  private def writeSelectedBank(
+    write: Valid[RtRequestControlStoreWrite],
+    selectedBank: Int
+  ): Unit = {
+    val writeIndex = write.bits.requestControlIndex
     val writeBank = bankIndex(writeIndex)
     val writeRow = rowIndex(writeIndex)
-    val stack = RtStackControl.unpack(io.write.bits.control.stackControl)
 
-    assert(writeIndex < params.entryCount.U, "RT request-control write index is out of range")
-    assert(RtRequestPhase.isLegal(io.write.bits.control.phase), "RT request phase is reserved")
-    assert(stack.reservedZero === 0.U, "RT stack-control reserved bits must remain zero")
-    assert(stack.stackCount <= 6.U, "RT stack count exceeds the six-slot frontier")
-    when(stack.stackCount =/= 0.U) {
-      assert(stack.stackTopPtr < 6.U, "RT stack top points outside the six-slot frontier")
-    }
-    when(stack.currentEntryValid) {
-      assert(stack.currentEntrySlot < 6.U, "RT current entry points outside the six-slot frontier")
-    }
-
-    when(writeIndex < params.entryCount.U) {
-      for (bank <- 0 until params.bankCount) {
-        when(writeBank === bank.U) {
-          controlBanks(bank)(writeRow) := io.write.bits.control
-          freeSidecars(bank) := freeSidecars(bank).bitSet(
-            writeRow,
-            io.write.bits.control.phase === RtRequestPhase.Free
-          )
-          for (target <- 0 until 4) {
-            readySidecars(target)(bank) := readySidecars(target)(bank).bitSet(
-              writeRow,
-              io.write.bits.control.phase === RtRequestPhase.Ready &&
-                io.write.bits.control.target === target.U(RtTarget.width.W)
-            )
-          }
-          when(io.write.bits.commitStateWriteEnable) {
-            commitStateBanks(bank)(writeRow) := io.write.bits.commitState
-          }
-        }
+    when(write.valid && writeIndex < params.entryCount.U && writeBank === selectedBank.U) {
+      controlBanks(selectedBank)(writeRow) := write.bits.control
+      freeSidecars(selectedBank) := freeSidecars(selectedBank).bitSet(
+        writeRow,
+        write.bits.control.phase === RtRequestPhase.Free
+      )
+      for (target <- 0 until 4) {
+        readySidecars(target)(selectedBank) := readySidecars(target)(selectedBank).bitSet(
+          writeRow,
+          write.bits.control.phase === RtRequestPhase.Ready &&
+            write.bits.control.target === target.U(RtTarget.width.W)
+        )
       }
+      when(write.bits.commitStateWriteEnable) {
+        commitStateBanks(selectedBank)(writeRow) := write.bits.commitState
+      }
+    }
+  }
+
+  validateWrite(io.write)
+  for (bank <- 0 until params.bankCount) {
+    validateWrite(io.bankWrite(bank))
+    when(io.bankWrite(bank).valid) {
+      assert(bankIndex(io.bankWrite(bank).bits.requestControlIndex) === bank.U,
+        "RT bank write was presented to the wrong physical bank")
+    }
+    val legacySelectsBank = io.write.valid &&
+      bankIndex(io.write.bits.requestControlIndex) === bank.U
+    assert(!(legacySelectsBank && io.bankWrite(bank).valid),
+      "RT request-control bank accepts at most one write per cycle")
+
+    when(io.bankWrite(bank).valid) {
+      writeSelectedBank(io.bankWrite(bank), bank)
+    }.otherwise {
+      val selectedLegacy = Wire(Valid(new RtRequestControlStoreWrite(params)))
+      selectedLegacy.valid := legacySelectsBank
+      selectedLegacy.bits := io.write.bits
+      writeSelectedBank(selectedLegacy, bank)
     }
   }
 }

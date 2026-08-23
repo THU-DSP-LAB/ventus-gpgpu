@@ -15,6 +15,9 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
 
   private def clearWrite(dut: RtRequestControlStore): Unit = {
     dut.io.write.valid.poke(false.B)
+    for (bank <- 0 until dut.io.bankWrite.length) {
+      dut.io.bankWrite(bank).valid.poke(false.B)
+    }
   }
 
   private def pokeWriteDefaults(dut: RtRequestControlStore): Unit = {
@@ -38,6 +41,36 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.write.bits.commitState.boundaryEntryIndex.poke(0.U)
     dut.io.write.bits.commitState.forwardSlotValid.poke(false.B)
     dut.io.write.bits.commitState.forwardSlotIndex.poke(0.U)
+  }
+
+  private def pokeBankWrite(
+    dut: RtRequestControlStore,
+    bank: Int,
+    index: Int,
+    target: Int
+  ): Unit = {
+    val write = dut.io.bankWrite(bank)
+    write.valid.poke(true.B)
+    write.bits.requestControlIndex.poke(index.U)
+    write.bits.control.hardwareWarpId.poke(0.U)
+    write.bits.control.laneId.poke(index.U)
+    write.bits.control.privateSlotAddress.poke((0x1000 + index * 0x80).U)
+    write.bits.control.phase.poke(RtRequestPhase.Ready)
+    write.bits.control.target.poke(target.U)
+    write.bits.control.stackControl.poke(1.U)
+    for (slot <- 0 until 6) {
+      write.bits.control.frontierSlotClass(slot).poke(RtTarget.Node)
+    }
+    write.bits.commitStateWriteEnable.poke(false.B)
+    write.bits.commitState.privateAckPendingMask.poke(0.U)
+    write.bits.commitState.publicAckPendingMask.poke(0.U)
+    write.bits.commitState.transitionKind.poke(0.U)
+    write.bits.commitState.compactResult.poke(0.U)
+    write.bits.commitState.faultClass.poke(0.U)
+    write.bits.commitState.boundaryEntryValid.poke(false.B)
+    write.bits.commitState.boundaryEntryIndex.poke(0.U)
+    write.bits.commitState.forwardSlotValid.poke(false.B)
+    write.bits.commitState.forwardSlotIndex.poke(0.U)
   }
 
   private def writeControl(
@@ -130,6 +163,26 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.bankReadyMask(RtTarget.PrimitiveValue)(0).expect(0.U)
       dut.io.bankFreeMask(0).expect("b10".U)
       dut.io.controlRead(0).target.expect(RtTarget.Node)
+    }
+  }
+
+  "different physical banks accept control transitions in the same cycle" in {
+    val bankedWidths = RtV5BundleWidths.fromCounts(8, 8, 2, 2)
+    val bankedParams = RtRequestControlStoreParams(8, 2, bankedWidths, bankCount = 4)
+    test(new RtRequestControlStore(bankedParams)) { dut =>
+      dut.io.readIndex(0).poke(0.U)
+      dut.io.readIndex(1).poke(1.U)
+      clearWrite(dut)
+      pokeBankWrite(dut, bank = 0, index = 0, target = RtTarget.NodeValue)
+      pokeBankWrite(dut, bank = 1, index = 1, target = RtTarget.PrimitiveValue)
+      dut.clock.step()
+      clearWrite(dut)
+
+      dut.io.controlRead(0).target.expect(RtTarget.Node)
+      dut.io.controlRead(1).target.expect(RtTarget.Primitive)
+      dut.io.bankReadyMask(RtTarget.NodeValue)(0).expect("b01".U)
+      dut.io.bankReadyMask(RtTarget.PrimitiveValue)(1).expect("b01".U)
+      dut.io.freeMask.expect("hfc".U)
     }
   }
 
