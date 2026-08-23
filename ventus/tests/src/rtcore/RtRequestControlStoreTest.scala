@@ -80,10 +80,16 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
       writeControl(dut, 2, RtRequestPhase.CommitWaitValue, RtTarget.NodeValue)
 
       dut.io.freeMask.expect("b1000".U)
+      dut.io.bankFreeMask(0).expect(0.U)
+      dut.io.bankFreeMask(1).expect(0.U)
+      dut.io.bankFreeMask(2).expect(0.U)
+      dut.io.bankFreeMask(3).expect(1.U)
       dut.io.readyMask(RtTarget.NodeValue).expect("b0001".U)
       dut.io.readyMask(RtTarget.PrimitiveValue).expect("b0010".U)
       dut.io.readyMask(RtTarget.InstanceValue).expect(0.U)
       dut.io.readyMask(RtTarget.FrontierControlValue).expect(0.U)
+      dut.io.bankReadyMask(RtTarget.NodeValue)(0).expect(1.U)
+      dut.io.bankReadyMask(RtTarget.PrimitiveValue)(1).expect(1.U)
 
       writeControl(dut, 0, RtRequestPhase.ReadyValue, RtTarget.InstanceValue)
       dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
@@ -91,6 +97,39 @@ class RtRequestControlStoreTest extends AnyFreeSpec with ChiselScalatestTester {
 
       writeControl(dut, 0, RtRequestPhase.OperandWaitValue, RtTarget.InstanceValue)
       dut.io.readyMask(RtTarget.InstanceValue).expect(0.U)
+    }
+  }
+
+  "bank-local sidecars preserve row order and isolate bank updates" in {
+    val bankedWidths = RtV5BundleWidths.fromCounts(8, 8, 2, 2)
+    val bankedParams = RtRequestControlStoreParams(8, 2, bankedWidths, bankCount = 4)
+    test(new RtRequestControlStore(bankedParams)) { dut =>
+      dut.io.readIndex(0).poke(0.U)
+      dut.io.readIndex(1).poke(4.U)
+      clearWrite(dut)
+
+      writeControl(dut, 0, RtRequestPhase.ReadyValue, RtTarget.NodeValue)
+      writeControl(dut, 4, RtRequestPhase.ReadyValue, RtTarget.PrimitiveValue)
+      writeControl(dut, 3, RtRequestPhase.ReadyValue, RtTarget.InstanceValue)
+
+      dut.io.bankReadyMask(RtTarget.NodeValue)(0).expect("b01".U)
+      dut.io.bankReadyMask(RtTarget.PrimitiveValue)(0).expect("b10".U)
+      dut.io.bankReadyMask(RtTarget.InstanceValue)(3).expect("b01".U)
+      dut.io.bankFreeMask(0).expect(0.U)
+      dut.io.bankFreeMask(1).expect("b11".U)
+      dut.io.bankFreeMask(2).expect("b11".U)
+      dut.io.bankFreeMask(3).expect("b10".U)
+
+      dut.io.controlRead(0).target.expect(RtTarget.Node)
+      dut.io.controlRead(1).target.expect(RtTarget.Primitive)
+      dut.io.readyMask(RtTarget.NodeValue).expect("h01".U)
+      dut.io.readyMask(RtTarget.PrimitiveValue).expect("h10".U)
+      dut.io.readyMask(RtTarget.InstanceValue).expect("h08".U)
+
+      writeControl(dut, 4, RtRequestPhase.FreeValue, RtTarget.PrimitiveValue)
+      dut.io.bankReadyMask(RtTarget.PrimitiveValue)(0).expect(0.U)
+      dut.io.bankFreeMask(0).expect("b10".U)
+      dut.io.controlRead(0).target.expect(RtTarget.Node)
     }
   }
 

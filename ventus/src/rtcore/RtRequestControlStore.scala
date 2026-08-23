@@ -5,16 +5,24 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Cat, Decoupled, PopCount, PriorityEncoder, Valid}
+import chisel3.util.{Cat, Decoupled, Mux1H, PopCount, PriorityEncoder, Valid, log2Ceil}
 
 case class RtRequestControlStoreParams(
   entryCount: Int,
   readPortCount: Int,
-  widths: RtV5BundleWidths
+  widths: RtV5BundleWidths,
+  bankCount: Int = 4
 ) {
   require(entryCount > 0)
   require(readPortCount > 0)
+  require(bankCount > 1)
+  require((bankCount & (bankCount - 1)) == 0, "RT request-control bank count must be a power of two")
+  require(entryCount % bankCount == 0, "RT request-control entries must divide evenly across banks")
   require((BigInt(1) << widths.requestIndexBits) >= entryCount)
+
+  val entriesPerBank: Int = entryCount / bankCount
+  val bankIndexBits: Int = log2Ceil(bankCount)
+  val rowIndexBits: Int = math.max(1, log2Ceil(entriesPerBank))
 }
 
 class RtRequestControlStoreWrite(params: RtRequestControlStoreParams) extends Bundle {
@@ -30,44 +38,84 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
     val readIndex = Input(Vec(params.readPortCount, UInt(params.widths.requestIndexBits.W)))
     val controlRead = Output(Vec(params.readPortCount, new RtRequestControlEntry(params.widths)))
     val commitStateRead = Output(Vec(params.readPortCount, new RtRequestCommitState(params.widths)))
+    val bankReadyMask = Output(Vec(4, Vec(params.bankCount, UInt(params.entriesPerBank.W))))
+    val bankFreeMask = Output(Vec(params.bankCount, UInt(params.entriesPerBank.W)))
     val readyMask = Output(Vec(4, UInt(params.entryCount.W)))
     val freeMask = Output(UInt(params.entryCount.W))
   })
 
   private val emptyControl = 0.U.asTypeOf(new RtRequestControlEntry(params.widths))
   private val emptyCommitState = 0.U.asTypeOf(new RtRequestCommitState(params.widths))
-  private val controlRows = RegInit(VecInit(Seq.fill(params.entryCount)(
-    0.U.asTypeOf(new RtRequestControlEntry(params.widths))
+  private val controlBanks = Seq.fill(params.bankCount)(RegInit(VecInit(
+    Seq.fill(params.entriesPerBank)(0.U.asTypeOf(new RtRequestControlEntry(params.widths)))
   )))
-  private val commitStateRows = RegInit(VecInit(Seq.fill(params.entryCount)(
-    0.U.asTypeOf(new RtRequestCommitState(params.widths))
+  private val commitStateBanks = Seq.fill(params.bankCount)(RegInit(VecInit(
+    Seq.fill(params.entriesPerBank)(0.U.asTypeOf(new RtRequestCommitState(params.widths)))
   )))
+  private val freeSidecars = RegInit(VecInit(Seq.fill(params.bankCount)(
+    ((BigInt(1) << params.entriesPerBank) - 1).U(params.entriesPerBank.W)
+  )))
+  private val readySidecars = RegInit(VecInit(Seq.fill(4)(VecInit(
+    Seq.fill(params.bankCount)(0.U(params.entriesPerBank.W))
+  ))))
+
+  private def bankIndex(index: UInt): UInt = index(params.bankIndexBits - 1, 0)
+
+  private def rowIndex(index: UInt): UInt = {
+    if (params.entriesPerBank == 1) {
+      0.U(params.rowIndexBits.W)
+    } else {
+      (index >> params.bankIndexBits)(params.rowIndexBits - 1, 0)
+    }
+  }
 
   for (port <- 0 until params.readPortCount) {
     val readInRange = io.readIndex(port) < params.entryCount.U
-    io.controlRead(port) := Mux(readInRange, controlRows(io.readIndex(port)), emptyControl)
-    io.commitStateRead(port) := Mux(readInRange, commitStateRows(io.readIndex(port)), emptyCommitState)
+    val selectedBank = bankIndex(io.readIndex(port))
+    val selectedRow = rowIndex(io.readIndex(port))
+    val bankControl = Mux1H((0 until params.bankCount).map { bank =>
+      (selectedBank === bank.U) -> controlBanks(bank)(selectedRow)
+    })
+    val bankCommitState = Mux1H((0 until params.bankCount).map { bank =>
+      (selectedBank === bank.U) -> commitStateBanks(bank)(selectedRow)
+    })
+    io.controlRead(port) := Mux(readInRange, bankControl, emptyControl)
+    io.commitStateRead(port) := Mux(readInRange, bankCommitState, emptyCommitState)
     assert(readInRange, "RT request-control read index is out of range")
   }
+
+  io.bankFreeMask := freeSidecars
+  io.bankReadyMask := readySidecars
 
   val readyProjection = Wire(Vec(4, Vec(params.entryCount, Bool())))
   val freeProjection = Wire(Vec(params.entryCount, Bool()))
   for (entry <- 0 until params.entryCount) {
-    freeProjection(entry) := controlRows(entry).phase === RtRequestPhase.Free
+    val bank = entry % params.bankCount
+    val row = entry / params.bankCount
+    freeProjection(entry) := freeSidecars(bank)(row)
     for (target <- 0 until 4) {
-      readyProjection(target)(entry) :=
-        controlRows(entry).phase === RtRequestPhase.Ready &&
-          controlRows(entry).target === target.U(RtTarget.width.W)
+      readyProjection(target)(entry) := readySidecars(target)(bank)(row)
     }
-    assert(PopCount(VecInit((0 until 4).map(target => readyProjection(target)(entry)))) <= 1.U)
   }
   io.freeMask := freeProjection.asUInt
   for (target <- 0 until 4) {
     io.readyMask(target) := readyProjection(target).asUInt
   }
 
+  for {
+    bank <- 0 until params.bankCount
+    row <- 0 until params.entriesPerBank
+  } {
+    val targetReady = VecInit((0 until 4).map(target => readySidecars(target)(bank)(row)))
+    assert(PopCount(targetReady) <= 1.U, "RT request may be projected ready for at most one target")
+    assert(!(freeSidecars(bank)(row) && targetReady.asUInt.orR),
+      "RT request cannot be both free and target-ready")
+  }
+
   when(io.write.valid) {
     val writeIndex = io.write.bits.requestControlIndex
+    val writeBank = bankIndex(writeIndex)
+    val writeRow = rowIndex(writeIndex)
     val stack = RtStackControl.unpack(io.write.bits.control.stackControl)
 
     assert(writeIndex < params.entryCount.U, "RT request-control write index is out of range")
@@ -82,9 +130,24 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
     }
 
     when(writeIndex < params.entryCount.U) {
-      controlRows(writeIndex) := io.write.bits.control
-      when(io.write.bits.commitStateWriteEnable) {
-        commitStateRows(writeIndex) := io.write.bits.commitState
+      for (bank <- 0 until params.bankCount) {
+        when(writeBank === bank.U) {
+          controlBanks(bank)(writeRow) := io.write.bits.control
+          freeSidecars(bank) := freeSidecars(bank).bitSet(
+            writeRow,
+            io.write.bits.control.phase === RtRequestPhase.Free
+          )
+          for (target <- 0 until 4) {
+            readySidecars(target)(bank) := readySidecars(target)(bank).bitSet(
+              writeRow,
+              io.write.bits.control.phase === RtRequestPhase.Ready &&
+                io.write.bits.control.target === target.U(RtTarget.width.W)
+            )
+          }
+          when(io.write.bits.commitStateWriteEnable) {
+            commitStateBanks(bank)(writeRow) := io.write.bits.commitState
+          }
+        }
       }
     }
   }
