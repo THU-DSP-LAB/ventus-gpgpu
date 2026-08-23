@@ -391,9 +391,10 @@ class pipe() extends Module{
 
   issueV.io.out_vALU<>valu.io.in
   issueX.io.out_vALU.ready := false.B
-  // The V5 RT issue carrier is implemented and independently verified, but it
-  // remains fail-closed here until the SM-shared LSU response/tag interface is
-  // available. Do not route a provisional hard operation through generic vALU.
+  // The V5 carrier and the current-Ventus SharedMemory/L1D port adapters are
+  // implemented independently.  Issue remains fail-closed here until the
+  // production RtCore top connects operand fetch, compute/commit, writeback,
+  // and those adapters; it no longer waits for a future four-subcore LSU.
   issueV.io.out_RT.ready := false.B
   issueX.io.out_RT.ready := false.B
   issueV.io.out_LSU<>lsu.io.lsu_req
