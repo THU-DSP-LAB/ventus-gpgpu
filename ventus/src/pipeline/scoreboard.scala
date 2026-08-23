@@ -15,6 +15,16 @@ import chisel3.util.{Decoupled, DecoupledIO, MuxLookup, Queue, UIntToOH}
 import top.parameters._
 import IDecode._
 
+object RtDecodeCmd {
+  val width = 2
+  val NoneValue = 0
+  val TraverseValue = 1
+  val ReleaseValue = 2
+
+  def None: UInt = NoneValue.U(width.W)
+  def Traverse: UInt = TraverseValue.U(width.W)
+  def Release: UInt = ReleaseValue.U(width.W)
+}
 
 class CtrlSigs extends Bundle {
   val inst = UInt(32.W)
@@ -42,6 +52,7 @@ class CtrlSigs extends Bundle {
   val tc = Bool()
   val disable_mask = Bool()
   val custom_signal_0 = Bool()
+  val rt_cmd = UInt(RtDecodeCmd.width.W)
   val mem_cmd = UInt(2.W)
   val mop = UInt(2.W)
   val reg_idx1 = UInt((regidx_width + regext_width).W) // 8.W

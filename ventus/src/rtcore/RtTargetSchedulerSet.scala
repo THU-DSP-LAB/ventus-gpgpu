@@ -1,0 +1,87 @@
+/*
+ * Copyright (c) 2026 International Innovation Center of Tsinghua University, Shanghai
+ * Ventus is licensed under Mulan PSL v2.
+ */
+package rtcore
+
+import chisel3._
+import chisel3.util.Decoupled
+
+case class RtTargetSchedulerSetParams(
+  core: RtCoreParams,
+  nodeSlots: Int = 32,
+  primitiveSlots: Int = 16,
+  instanceSlots: Int = 8,
+  frontierSlots: Int = 4
+)
+
+/** The four target schedulers remain independent up to the banked store ports. */
+class RtTargetSchedulerSet(params: RtTargetSchedulerSetParams) extends Module {
+  private val core = params.core
+  private val pathParams = Seq(
+    RtTargetIssuePathParams(core.requestEntryCount, params.nodeSlots,
+      RtTarget.NodeValue, popFrontierOnIssue = true, 0x7, 0xf, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, params.primitiveSlots,
+      RtTarget.PrimitiveValue, popFrontierOnIssue = true, 0xf, 0x3, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, params.instanceSlots,
+      RtTarget.InstanceValue, popFrontierOnIssue = true, 0xf, 0xf, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, params.frontierSlots,
+      RtTarget.FrontierControlValue, popFrontierOnIssue = false, 0x3, 0x0, core.widths)
+  )
+  private val paths = pathParams.map(path => Module(new RtTargetIssuePath(path)))
+
+  val io = IO(new Bundle {
+    val readyMask = Input(Vec(4, UInt(core.requestEntryCount.W)))
+    val requestReadIndex = Output(Vec(4, UInt(core.widths.requestIndexBits.W)))
+    val requestControl = Input(Vec(4, new RtRequestControlEntry(core.widths)))
+    val stateWrite = Vec(4, Decoupled(new RtRequestControlUpdate(core.widths)))
+
+    val nodeProgress = Flipped(Decoupled(new RtOperationSlotArrayProgress(
+      RtOperationSlotArrayParams(params.nodeSlots, core.widths))))
+    val primitiveProgress = Flipped(Decoupled(new RtOperationSlotArrayProgress(
+      RtOperationSlotArrayParams(params.primitiveSlots, core.widths))))
+    val instanceProgress = Flipped(Decoupled(new RtOperationSlotArrayProgress(
+      RtOperationSlotArrayParams(params.instanceSlots, core.widths))))
+    val frontierProgress = Flipped(Decoupled(new RtOperationSlotArrayProgress(
+      RtOperationSlotArrayParams(params.frontierSlots, core.widths))))
+
+    val nodeUnitIssue = Decoupled(new RtOperationSlotArrayOwnerEvent(
+      RtOperationSlotArrayParams(params.nodeSlots, core.widths)))
+    val primitiveUnitIssue = Decoupled(new RtOperationSlotArrayOwnerEvent(
+      RtOperationSlotArrayParams(params.primitiveSlots, core.widths)))
+    val instanceUnitIssue = Decoupled(new RtOperationSlotArrayOwnerEvent(
+      RtOperationSlotArrayParams(params.instanceSlots, core.widths)))
+    val frontierUnitIssue = Decoupled(new RtOperationSlotArrayOwnerEvent(
+      RtOperationSlotArrayParams(params.frontierSlots, core.widths)))
+    val nodeFaultResult = Decoupled(new RtOperationSlotArrayPromotion(
+      RtOperationSlotArrayParams(params.nodeSlots, core.widths)))
+    val primitiveFaultResult = Decoupled(new RtOperationSlotArrayPromotion(
+      RtOperationSlotArrayParams(params.primitiveSlots, core.widths)))
+    val instanceFaultResult = Decoupled(new RtOperationSlotArrayPromotion(
+      RtOperationSlotArrayParams(params.instanceSlots, core.widths)))
+    val frontierFaultResult = Decoupled(new RtOperationSlotArrayPromotion(
+      RtOperationSlotArrayParams(params.frontierSlots, core.widths)))
+  })
+
+  for (target <- 0 until 4) {
+    paths(target).io.readyMask := io.readyMask(target)
+    paths(target).io.requestControl := io.requestControl(target)
+    io.requestReadIndex(target) := paths(target).io.requestReadIndex
+    io.stateWrite(target) <> paths(target).io.stateWrite
+    paths(target).io.ownerMayAdvance.foreach(_ := true.B)
+    paths(target).io.promote.ready := true.B
+  }
+
+  paths(0).io.progress <> io.nodeProgress
+  paths(1).io.progress <> io.primitiveProgress
+  paths(2).io.progress <> io.instanceProgress
+  paths(3).io.progress <> io.frontierProgress
+  io.nodeUnitIssue <> paths(0).io.unitIssue
+  io.primitiveUnitIssue <> paths(1).io.unitIssue
+  io.instanceUnitIssue <> paths(2).io.unitIssue
+  io.frontierUnitIssue <> paths(3).io.unitIssue
+  io.nodeFaultResult <> paths(0).io.faultResult
+  io.primitiveFaultResult <> paths(1).io.faultResult
+  io.instanceFaultResult <> paths(2).io.faultResult
+  io.frontierFaultResult <> paths(3).io.faultResult
+}

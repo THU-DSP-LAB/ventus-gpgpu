@@ -50,6 +50,7 @@ class Issue extends Module{
     val out_CSR=DecoupledIO(new csrExeData())
     val out_MUL=DecoupledIO(new vExeData)
     val out_TC=DecoupledIO(new vExeData)
+    val out_RT=DecoupledIO(new vExeData)
   })
   val inputBuf=Queue.apply(io.in,0)//Module(new Queue(new vExeData,entries = 1,pipe=true))
 
@@ -64,6 +65,7 @@ class Issue extends Module{
   io.out_SFU.bits:=inputBuf.bits
   io.out_LSU.bits:=inputBuf.bits
   io.out_TC.bits:=inputBuf.bits
+  io.out_RT.bits:=inputBuf.bits
   io.out_SIMT.bits.PC_branch:=inputBuf.bits.in3(0)
   io.out_SIMT.bits.PC_execute := inputBuf.bits.ctrl.pc
   //io.out_SIMT.bits.PC_reconv := inputBuf.bits.in1(0)
@@ -85,6 +87,7 @@ class Issue extends Module{
   io.out_CSR.bits.in1:=inputBuf.bits.in1(0)
 
   io.out_TC.valid:=false.B
+  io.out_RT.valid:=false.B
   io.out_sALU.valid:=false.B
   io.out_vALU.valid:=false.B
   io.out_SIMT.valid:=false.B
@@ -95,7 +98,10 @@ class Issue extends Module{
   io.out_CSR.valid:=false.B
   io.out_SFU.valid:=false.B
   inputBuf.ready:=false.B
-  when(inputBuf.bits.ctrl.tc){
+  when(inputBuf.bits.ctrl.rt_cmd =/= RtDecodeCmd.None){
+    io.out_RT.valid := inputBuf.valid
+    inputBuf.ready := io.out_RT.ready
+  }.elsewhen(inputBuf.bits.ctrl.tc){
     io.out_TC.valid:=inputBuf.valid
     inputBuf.ready:=io.out_TC.ready
   }.elsewhen(inputBuf.bits.ctrl.sfu){
@@ -175,7 +181,9 @@ class XVDualIssue(num_buffer: Int) extends Module{
     val out = Wire(new Bool)
     // sALU | CSR | warpscheduler
     // vFPU | vSFU | vALU&SIMT | vMUL | vTC | LSU
-    when(in.ctrl.tc || in.ctrl.fp || in.ctrl.mul || in.ctrl.sfu || in.ctrl.mem){
+    when(in.ctrl.rt_cmd =/= RtDecodeCmd.None){
+      out := true.B
+    }.elsewhen(in.ctrl.tc || in.ctrl.fp || in.ctrl.mul || in.ctrl.sfu || in.ctrl.mem){
       out := true.B
     }.elsewhen(in.ctrl.csr.orR || in.ctrl.barrier){
       out := false.B
@@ -215,6 +223,7 @@ class IssueV2 extends Module {
     val out_CSR = DecoupledIO(new csrExeData())
     val out_MUL = DecoupledIO(new vExeData)
     val out_TC = DecoupledIO(new vExeData)
+    val out_RT = DecoupledIO(new vExeData)
   })
   class vALU_SIMT_Comb extends Bundle{
     val en = UInt(2.W) // high: SIMT, low: vALU
@@ -230,6 +239,7 @@ class IssueV2 extends Module {
   val arb_CSR = Module(new RRArbiter(new csrExeData, num_issue))
   val arb_MUL = Module(new RRArbiter(new vExeData, num_issue))
   val arb_TC = Module(new RRArbiter(new vExeData, num_issue))
+  val arb_RT = Module(new RRArbiter(new vExeData, num_issue))
 
   val inputBuf = io.in.map{Queue.apply(_, 0)}
   (0 until num_issue).foreach{ i =>
@@ -242,7 +252,11 @@ class IssueV2 extends Module {
     arb_CSR.io.in(i).valid := false.B
     arb_MUL.io.in(i).valid := false.B
     arb_TC.io.in(i).valid := false.B
-    when(inputBuf(i).deq().ctrl.tc){  // TC
+    arb_RT.io.in(i).valid := false.B
+    when(inputBuf(i).deq().ctrl.rt_cmd =/= RtDecodeCmd.None){
+      arb_RT.io.in(i).valid := inputBuf(i).valid
+      inputBuf(i).ready := arb_RT.io.in(i).ready
+    }.elsewhen(inputBuf(i).deq().ctrl.tc){  // TC
       arb_TC.io.in(i).valid := inputBuf(i).valid
       inputBuf(i).ready := arb_TC.io.in(i).ready
     }.elsewhen(inputBuf(i).deq().ctrl.sfu){ // SFU
@@ -272,6 +286,7 @@ class IssueV2 extends Module {
     }
 
     arb_TC.io.in(i).bits := inputBuf(i).bits
+    arb_RT.io.in(i).bits := inputBuf(i).bits
     arb_SFU.io.in(i).bits := inputBuf(i).bits
     arb_vFPU.io.in(i).bits := inputBuf(i).bits
     arb_MUL.io.in(i).bits := inputBuf(i).bits
@@ -300,6 +315,7 @@ class IssueV2 extends Module {
     }
   }
   io.out_TC <> arb_TC.io.out
+  io.out_RT <> arb_RT.io.out
   io.out_SFU <> arb_SFU.io.out
   io.out_vFPU <> arb_vFPU.io.out
   io.out_MUL <> arb_MUL.io.out

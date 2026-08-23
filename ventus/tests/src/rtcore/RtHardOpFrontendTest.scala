@@ -1,0 +1,244 @@
+/*
+ * Copyright (c) 2026 International Innovation Center of Tsinghua University, Shanghai
+ * Ventus is licensed under Mulan PSL v2.
+ */
+package play.rtcore
+
+import chisel3._
+import chisel3.util.Decoupled
+import chiseltest._
+import org.scalatest.freespec.AnyFreeSpec
+import rtcore._
+
+class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
+  private val storeParams = RtRequestControlStoreParams(
+    params.requestEntryCount,
+    readPortCount = 1,
+    params.widths,
+    params.bankCount
+  )
+
+  val io = IO(new Bundle {
+    val issueHeader = Flipped(Decoupled(new RtHardOpIssueHeader(params)))
+    val issueLaneBeat = Flipped(Decoupled(new RtHardOpIssueLaneBeat(params)))
+    val fenceReady = Input(Vec(params.warpCount, Bool()))
+    val placementValid = Input(Vec(params.warpCount, Bool()))
+    val privateRegionBase = Input(Vec(params.warpCount, UInt(32.W)))
+    val privateRegionLimit = Input(Vec(params.warpCount, UInt(32.W)))
+    val ownersQuiescent = Input(Vec(params.warpCount, Bool()))
+    val completion = Flipped(Decoupled(new RtLaneCompletion(params)))
+    val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
+    val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
+    val protocolFault = Decoupled(new RtProtocolFault(params.widths))
+    val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
+    val readyMask = Output(Vec(4, UInt(params.requestEntryCount.W)))
+    val freeMask = Output(UInt(params.requestEntryCount.W))
+  })
+
+  private val frontend = Module(new RtHardOpFrontend(params))
+  private val store = Module(new RtRequestControlStore(storeParams))
+
+  frontend.io.issueHeader <> io.issueHeader
+  frontend.io.issueLaneBeat <> io.issueLaneBeat
+  frontend.io.fenceReady := io.fenceReady
+  frontend.io.placementValid := io.placementValid
+  frontend.io.privateRegionBase := io.privateRegionBase
+  frontend.io.privateRegionLimit := io.privateRegionLimit
+  frontend.io.ownersQuiescent := io.ownersQuiescent
+  frontend.io.freeMask := store.io.freeMask
+  frontend.io.controlRead := store.io.controlRead(0)
+  store.io.readIndex(0) := frontend.io.controlReadIndex
+  frontend.io.controlWrite.ready := true.B
+  store.io.write.valid := frontend.io.controlWrite.valid
+  store.io.write.bits := frontend.io.controlWrite.bits
+  for (bank <- 0 until params.bankCount) {
+    store.io.bankWrite(bank).valid := false.B
+    store.io.bankWrite(bank).bits := 0.U.asTypeOf(store.io.bankWrite(bank).bits)
+  }
+
+  frontend.io.completion <> io.completion
+  io.traverseWriteback <> frontend.io.traverseWriteback
+  io.releaseCompletion <> frontend.io.releaseCompletion
+  io.protocolFault <> frontend.io.protocolFault
+  io.resident := frontend.io.resident
+  io.readyMask := store.io.readyMask
+  io.freeMask := store.io.freeMask
+}
+
+class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
+  private val params = RtCoreParams(
+    requestEntryCount = 8,
+    warpCount = 2,
+    laneCount = 8,
+    issueLanesPerBeat = 4,
+    bankCount = 4,
+    boundaryEntryCount = 2,
+    forwardSlotCount = 2
+  )
+
+  private def initialize(dut: RtHardOpFrontendHarness): Unit = {
+    dut.io.issueHeader.valid.poke(false.B)
+    dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+    dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+    dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+    dut.io.issueHeader.bits.issuePc.poke(0.U)
+    dut.io.issueHeader.bits.activeLaneMask.poke(0.U)
+    dut.io.issueLaneBeat.valid.poke(false.B)
+    dut.io.issueLaneBeat.bits.addressKind.poke(RtIssueAddressKind.Pds)
+    dut.io.issueLaneBeat.bits.beatIndex.poke(0.U)
+    dut.io.issueLaneBeat.bits.laneValid.poke(0.U)
+    for (lane <- 0 until params.issueLanesPerBeat) {
+      dut.io.issueLaneBeat.bits.address(lane).poke(0.U)
+    }
+    for (warp <- 0 until params.warpCount) {
+      dut.io.fenceReady(warp).poke(true.B)
+      dut.io.placementValid(warp).poke(true.B)
+      dut.io.privateRegionBase(warp).poke("h1000".U)
+      dut.io.privateRegionLimit(warp).poke("h2000".U)
+      dut.io.ownersQuiescent(warp).poke(true.B)
+    }
+    dut.io.completion.valid.poke(false.B)
+    dut.io.completion.bits.requestControlIndex.poke(0.U)
+    dut.io.completion.bits.hardwareWarpId.poke(0.U)
+    dut.io.completion.bits.laneId.poke(0.U)
+    dut.io.completion.bits.compactResult.poke(0.U)
+    dut.io.completion.bits.terminal.poke(false.B)
+    dut.io.completion.bits.faultClass.poke(0.U)
+    dut.io.traverseWriteback.ready.poke(false.B)
+    dut.io.releaseCompletion.ready.poke(false.B)
+    dut.io.protocolFault.ready.poke(false.B)
+  }
+
+  private def sendHeader(
+    dut: RtHardOpFrontendHarness,
+    operation: UInt,
+    mask: Int,
+    destination: Int,
+    pc: Int
+  ): Unit = {
+    dut.io.issueHeader.bits.operation.poke(operation)
+    dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+    dut.io.issueHeader.bits.destinationVreg.poke(destination.U)
+    dut.io.issueHeader.bits.issuePc.poke(pc.U)
+    dut.io.issueHeader.bits.activeLaneMask.poke(mask.U)
+    dut.io.issueHeader.valid.poke(true.B)
+    dut.io.issueHeader.ready.expect(true.B)
+    dut.clock.step()
+    dut.io.issueHeader.valid.poke(false.B)
+  }
+
+  private def sendBeat(
+    dut: RtHardOpFrontendHarness,
+    kind: UInt,
+    laneValid: Int,
+    addresses: Seq[BigInt]
+  ): Unit = {
+    dut.io.issueLaneBeat.bits.addressKind.poke(kind)
+    dut.io.issueLaneBeat.bits.beatIndex.poke(0.U)
+    dut.io.issueLaneBeat.bits.laneValid.poke(laneValid.U)
+    addresses.zipWithIndex.foreach { case (address, lane) =>
+      dut.io.issueLaneBeat.bits.address(lane).poke(address.U)
+    }
+    dut.io.issueLaneBeat.valid.poke(true.B)
+    dut.io.issueLaneBeat.ready.expect(true.B)
+    dut.clock.step()
+    dut.io.issueLaneBeat.valid.poke(false.B)
+  }
+
+  private def completeLane(
+    dut: RtHardOpFrontendHarness,
+    lane: Int,
+    requestIndex: BigInt,
+    result: BigInt,
+    terminal: Boolean
+  ): Unit = {
+    dut.io.completion.bits.requestControlIndex.poke(requestIndex.U)
+    dut.io.completion.bits.hardwareWarpId.poke(0.U)
+    dut.io.completion.bits.laneId.poke(lane.U)
+    dut.io.completion.bits.compactResult.poke(result.U)
+    dut.io.completion.bits.terminal.poke(terminal.B)
+    dut.io.completion.bits.faultClass.poke(0.U)
+    dut.io.completion.valid.poke(true.B)
+    dut.io.completion.ready.expect(true.B)
+    dut.clock.step()
+    dut.io.completion.valid.poke(false.B)
+  }
+
+  "dual-source beats remain hidden until a whole-mask admission is published" in {
+    test(new RtHardOpFrontendHarness(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+
+      sendHeader(dut, RtHardOp.Traverse, mask = 0x05, destination = 9, pc = 0x80)
+      sendBeat(dut, RtIssueAddressKind.Pds, 0x05,
+        Seq(0x8000, 0, 0x8300, 0).map(BigInt(_)))
+      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      sendBeat(dut, RtIssueAddressKind.Private, 0x05,
+        Seq(0x1000, 0, 0x1100, 0).map(BigInt(_)))
+
+      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      dut.clock.step(4)
+      val request0 = dut.io.resident(0).laneRequestIndex(0).peek().litValue
+      val request2 = dut.io.resident(0).laneRequestIndex(2).peek().litValue
+      assert(request0 != request2)
+      val expectedReady = (BigInt(1) << request0.toInt) | (BigInt(1) << request2.toInt)
+      dut.io.readyMask(RtTarget.NodeValue).expect(expectedReady.U)
+      dut.io.resident(0).state.expect(RtResidentState.Active)
+      dut.io.resident(0).currentTraverseValid.expect(true.B)
+      dut.io.resident(0).softwarePdsAddress(0).expect("h8000".U)
+      dut.io.resident(0).softwarePdsAddress(2).expect("h8300".U)
+
+      completeLane(dut, lane = 0, request0, result = 0x11, terminal = true)
+      dut.io.traverseWriteback.valid.expect(false.B)
+      completeLane(dut, lane = 2, request2, result = 0x22, terminal = true)
+      dut.io.traverseWriteback.valid.expect(true.B)
+      dut.io.traverseWriteback.bits.destinationVreg.expect(9.U)
+      dut.io.traverseWriteback.bits.writeMask.expect("h05".U)
+      dut.io.traverseWriteback.bits.result(0).expect("h11".U)
+      dut.io.traverseWriteback.bits.result(2).expect("h22".U)
+
+      dut.clock.step(2)
+      dut.io.traverseWriteback.valid.expect(true.B)
+      dut.io.traverseWriteback.bits.result(2).expect("h22".U)
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.io.resident(0).currentTraverseValid.expect(false.B)
+
+      sendHeader(dut, RtHardOp.Release, mask = 0x05, destination = 0, pc = 0x84)
+      sendBeat(dut, RtIssueAddressKind.Pds, 0x05,
+        Seq(0x8000, 0, 0x8300, 0).map(BigInt(_)))
+      dut.clock.step()
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.releaseCompletion.bits.issuePc.expect("h84".U)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+    }
+  }
+
+  "duplicate or malformed address beats fail closed without publishing a request" in {
+    test(new RtHardOpFrontendHarness(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+      sendHeader(dut, RtHardOp.Traverse, mask = 0x03, destination = 1, pc = 0x40)
+
+      dut.io.issueLaneBeat.bits.addressKind.poke(RtIssueAddressKind.Pds)
+      dut.io.issueLaneBeat.bits.beatIndex.poke(0.U)
+      dut.io.issueLaneBeat.bits.laneValid.poke("h01".U)
+      for (lane <- 0 until params.issueLanesPerBeat) {
+        dut.io.issueLaneBeat.bits.address(lane).poke((0x8000 + lane * 4).U)
+      }
+      dut.io.issueLaneBeat.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.issueLaneBeat.valid.poke(false.B)
+
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.protocolFault.bits.cause.expect("h01".U)
+      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      dut.io.freeMask.expect("hff".U)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+    }
+  }
+}

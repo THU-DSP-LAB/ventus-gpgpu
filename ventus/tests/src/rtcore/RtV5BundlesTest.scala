@@ -51,12 +51,18 @@ class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
   }
 
   "V5 bundle widths match fixed fields and selected build widths" in {
+    val coreParams = RtCoreParams()
     assert((new RtStackControlFields).getWidth == 16)
     assert((new RtRequestControlEntry(widths)).getWidth == 74)
     assert((new RtRequestCommitState(widths)).getWidth == 60)
     assert((new RtUnitResultHeader(widths)).getWidth == 14)
     assert((new RtTransitionOfferHeader(widths)).getWidth == 56)
     assert((new RtProtocolFault(widths)).getWidth == 75)
+    assert((new RtHardOpIssueHeader(coreParams)).getWidth == 76)
+    assert((new RtHardOpIssueLaneBeat(coreParams)).getWidth == 267)
+    assert((new RtResidentWarpRecord(coreParams)).getWidth == 2507)
+    assert((new RtTraverseWriteback(coreParams)).getWidth == 1099)
+    assert((new RtReleaseCompletion(coreParams)).getWidth == 35)
   }
 
   "stack control packs fields into the frozen bit positions" in {
