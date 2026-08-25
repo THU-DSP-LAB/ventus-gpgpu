@@ -5,131 +5,310 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, Enum, MuxLookup}
+import chisel3.util.{Decoupled, MuxLookup, PriorityEncoder}
 
-/** Fixed-index Result Commit control plane.
-  *
-  * Wide private/public data crosses `publication` atomically and is owned by
-  * the memory/publication implementation until `publicationAck`. This module
-  * never waits for a next-target operation slot, so it cannot form the
-  * producer/commit/scheduler deadlock prohibited by the V5 contract.
-  */
-class RtResultCommitControl(params: RtCoreParams) extends Module {
+/** Result Commit ingress, bounded wide-entry storage and fixed-index ACK
+  * control.  No next-target operation slot is required for accepting or
+  * retiring an offer. */
+class RtResultCommitControl(
+  params: RtCoreParams,
+  ingressCount: Int = 8
+) extends Module {
+  require(ingressCount > 0)
   private val storeParams = RtRequestControlStoreParams(
-    params.requestEntryCount,
-    readPortCount = 1,
-    params.widths,
-    params.bankCount
-  )
+    params.requestEntryCount, 1, params.widths, params.bankCount)
 
   val io = IO(new Bundle {
-    val offer = Flipped(Decoupled(new RtTransitionOffer(params)))
+    val offer = Flipped(Vec(ingressCount, Decoupled(new RtTransitionOffer(params))))
+    val resumeOffer = Flipped(Decoupled(new RtTransitionOffer(params)))
     val controlReadIndex = Output(UInt(params.widths.requestIndexBits.W))
     val controlRead = Input(new RtRequestControlEntry(params.widths))
+    val commitStateRead = Input(new RtRequestCommitState(params.widths))
     val controlWrite = Decoupled(new RtRequestControlStoreWrite(storeParams))
-    val publication = Decoupled(new RtPublicationRequest(params))
-    val publicationAck = Flipped(Decoupled(UInt(params.widths.requestIndexBits.W)))
+    val privatePublication = Decoupled(new RtCommitDataEntry(params))
+    val boundaryPublication = Decoupled(new RtBoundaryDataEntry(params))
+    val privateAck = Flipped(Decoupled(new RtPrivatePublicationAck(params)))
+    val boundaryAck = Flipped(Decoupled(new RtBoundaryPublicationAck(params)))
     val completion = Decoupled(new RtLaneCompletion(params))
+    val protocolFault = Decoupled(new RtProtocolFault(params.widths))
   })
 
-  private val Seq(idle, stageControl, publishData, waitPublicationAck,
-    commitControl, emitCompletion) = Enum(6)
-  private val state = RegInit(idle)
-  private val offer = Reg(new RtTransitionOffer(params))
-  private val control = Reg(new RtRequestControlEntry(params.widths))
+  private val commitValid = RegInit(VecInit(
+    Seq.fill(params.commitEntryCount)(false.B)))
+  private val commitEntries = Reg(Vec(params.commitEntryCount,
+    new RtCommitDataEntry(params)))
+  private val boundaryValid = RegInit(VecInit(
+    Seq.fill(params.boundaryEntryCount)(false.B)))
+  private val boundaryArmed = RegInit(VecInit(
+    Seq.fill(params.boundaryEntryCount)(false.B)))
+  private val boundaryEntries = Reg(Vec(params.boundaryEntryCount,
+    new RtBoundaryDataEntry(params)))
 
-  io.offer.ready := state === idle
-  io.controlReadIndex := Mux(state === idle,
-    Mux(io.offer.valid, io.offer.bits.header.requestControlIndex, 0.U),
-    offer.header.requestControlIndex)
-  when(io.offer.fire) {
-    offer := io.offer.bits
-    control := io.controlRead
-    state := stageControl
-    assert(io.controlRead.phase === RtRequestPhase.Executing ||
-      io.controlRead.phase === RtRequestPhase.Queued)
-    assert(RtResultKind.isLegalOffer(
-      io.offer.bits.header.producerKind,
-      io.offer.bits.header.resultKind,
-      io.offer.bits.header.transitionKind))
-    assert(RtPrivateUpdateKind.isLegal(io.offer.bits.header.privateUpdateKind))
+  private val commitFreeMask = VecInit(commitValid.map(!_)).asUInt
+  private val boundaryFreeMask = VecInit(boundaryValid.map(!_)).asUInt
+  private val commitFreeAvailable = commitFreeMask.orR
+  private val boundaryFreeAvailable = boundaryFreeMask.orR
+  private val freeCommitIndex = PriorityEncoder(commitFreeMask)
+  private val freeBoundaryIndex = PriorityEncoder(boundaryFreeMask)
+
+  // Wide entries release when their payload transfers into the memory queue.
+  private val commitDispatch = Module(new RtRoundRobinSelector(
+    params.commitEntryCount, math.max(1, chisel3.util.log2Ceil(params.commitEntryCount))))
+  commitDispatch.io.readyMask := commitValid.asUInt
+  private val commitDispatchIndex = commitDispatch.io.issue.bits
+  io.privatePublication.valid := commitDispatch.io.issue.valid
+  io.privatePublication.bits := commitEntries(commitDispatchIndex)
+  commitDispatch.io.issue.ready := io.privatePublication.ready
+  when(io.privatePublication.fire) {
+    commitValid(commitDispatchIndex) := false.B
   }
 
-  private val needsPrivate = offer.privateDelta.fragmentValid.orR
-  private val needsBoundary = offer.header.boundaryFactsValid
-  private val needsPublication = needsPrivate || needsBoundary
+  private val boundaryDispatchMask = VecInit((0 until params.boundaryEntryCount).map(
+    index => boundaryValid(index) && boundaryArmed(index))).asUInt
+  private val boundaryDispatch = Module(new RtRoundRobinSelector(
+    params.boundaryEntryCount,
+    math.max(1, chisel3.util.log2Ceil(params.boundaryEntryCount))))
+  boundaryDispatch.io.readyMask := boundaryDispatchMask
+  private val boundaryDispatchIndex = boundaryDispatch.io.issue.bits
+  io.boundaryPublication.valid := boundaryDispatch.io.issue.valid
+  io.boundaryPublication.bits := boundaryEntries(boundaryDispatchIndex)
+  boundaryDispatch.io.issue.ready := io.boundaryPublication.ready
+  when(io.boundaryPublication.fire) {
+    boundaryValid(boundaryDispatchIndex) := false.B
+    boundaryArmed(boundaryDispatchIndex) := false.B
+  }
 
-  private val stagedControl = Wire(new RtRequestControlEntry(params.widths))
-  stagedControl := control
-  stagedControl.phase := Mux(needsBoundary,
-    RtRequestPhase.BoundaryWait, RtRequestPhase.CommitWait)
-  stagedControl.target := offer.header.readyTargetNext
-  stagedControl.stackControl := offer.header.stackControlNext
+  private def needsPrivate(offer: RtTransitionOffer): Bool =
+    offer.privateDelta.fragmentValid.orR
+  private def needsBoundary(offer: RtTransitionOffer): Bool =
+    offer.header.boundaryFactsValid &&
+      offer.boundaryProjection.kind =/= RtBoundaryProjectionKind.None
+  private def resourcesAvailable(offer: RtTransitionOffer): Bool =
+    (!needsPrivate(offer) || commitFreeAvailable) &&
+      (!needsBoundary(offer) || boundaryFreeAvailable)
+
+  // Faults have priority only while eligible; a fault waiting for a missing
+  // boundary entry does not block a pure-control normal offer.
+  private val totalIngressCount = ingressCount + 1
+  private val faultIngress = Module(new RtResettableRRArbiter(
+    new RtTransitionOffer(params), totalIngressCount))
+  private val normalIngress = Module(new RtResettableRRArbiter(
+    new RtTransitionOffer(params), totalIngressCount))
+  for (index <- 0 until totalIngressCount) {
+    val input = if (index < ingressCount) io.offer(index) else io.resumeOffer
+    val isFault = input.bits.header.transitionKind === RtTransitionKind.Fault
+    val eligible = resourcesAvailable(input.bits)
+    faultIngress.io.in(index).valid := input.valid && isFault && eligible
+    faultIngress.io.in(index).bits := input.bits
+    normalIngress.io.in(index).valid := input.valid && !isFault && eligible
+    normalIngress.io.in(index).bits := input.bits
+    input.ready := Mux(isFault,
+      faultIngress.io.in(index).ready && eligible,
+      normalIngress.io.in(index).ready && eligible)
+  }
+  private val selectedIngressValid = faultIngress.io.out.valid || normalIngress.io.out.valid
+  private val selectedIngress = Mux(faultIngress.io.out.valid,
+    faultIngress.io.out.bits, normalIngress.io.out.bits)
+  private val selectedResume = Mux(faultIngress.io.out.valid,
+    faultIngress.io.chosen === ingressCount.U,
+    normalIngress.io.chosen === ingressCount.U)
+
+  private val controlReadyMask = RegInit(0.U(params.requestEntryCount.W))
+  private val controlFinalize = Module(new RtRoundRobinSelector(
+    params.requestEntryCount, params.widths.requestIndexBits))
+  controlFinalize.io.readyMask := controlReadyMask
+  private val finalIndex = controlFinalize.io.issue.bits
+  private val hasFinal = controlFinalize.io.issue.valid
+  private val hasAck = io.privateAck.valid || io.boundaryAck.valid
+  private val selectPrivateAck = io.privateAck.valid
+  private val ackOwner = Mux(selectPrivateAck,
+    io.privateAck.bits.ownerRequestIndex,
+    io.boundaryAck.bits.ownerRequestIndex)
+
+  private val actionFinalize = hasFinal
+  private val actionAck = !hasFinal && hasAck
+  private val actionIngress = !hasFinal && !hasAck && selectedIngressValid
+  io.controlReadIndex := Mux(actionFinalize, finalIndex,
+    Mux(actionAck, ackOwner,
+      Mux(actionIngress, selectedIngress.header.requestControlIndex, 0.U)))
+
+  private val faultValid = RegInit(false.B)
+  private val fault = Reg(new RtProtocolFault(params.widths))
+  io.protocolFault.valid := faultValid
+  io.protocolFault.bits := fault
+  when(io.protocolFault.fire) { faultValid := false.B }
+
+  private val ackMaskLegal = Mux(selectPrivateAck,
+    io.privateAck.bits.fragmentMask.orR &&
+      (io.commitStateRead.privateAckPendingMask & io.privateAck.bits.fragmentMask) ===
+        io.privateAck.bits.fragmentMask,
+    io.boundaryAck.bits.sectorMask.orR &&
+      (io.commitStateRead.publicAckPendingMask & io.boundaryAck.bits.sectorMask) ===
+        io.boundaryAck.bits.sectorMask)
+  private val ackPhaseLegal = Mux(selectPrivateAck,
+    io.controlRead.phase === RtRequestPhase.CommitWait,
+    io.controlRead.phase === RtRequestPhase.BoundaryWait)
+  private val ackLegal = ackMaskLegal && ackPhaseLegal
+
+  private val updatedAckState = Wire(new RtRequestCommitState(params.widths))
+  updatedAckState := io.commitStateRead
+  when(selectPrivateAck) {
+    updatedAckState.privateAckPendingMask :=
+      io.commitStateRead.privateAckPendingMask & ~io.privateAck.bits.fragmentMask
+  }.otherwise {
+    updatedAckState.publicAckPendingMask :=
+      io.commitStateRead.publicAckPendingMask & ~io.boundaryAck.bits.sectorMask
+  }
+
+  private val ingressStagedControl = Wire(new RtRequestControlEntry(params.widths))
+  ingressStagedControl := io.controlRead
+  ingressStagedControl.phase := RtRequestPhase.CommitWait
+  ingressStagedControl.target := selectedIngress.header.readyTargetNext
+  ingressStagedControl.stackControl := selectedIngress.header.stackControlNext
   for (slot <- 0 until 6) {
-    when(offer.header.slotClassUpdateMask(slot)) {
-      stagedControl.frontierSlotClass(slot) := offer.header.slotClassUpdateData(slot)
+    when(selectedIngress.header.slotClassUpdateMask(slot)) {
+      ingressStagedControl.frontierSlotClass(slot) :=
+        selectedIngress.header.slotClassUpdateData(slot)
     }
   }
 
+  private val ingressCommitState = Wire(new RtRequestCommitState(params.widths))
+  ingressCommitState := 0.U.asTypeOf(ingressCommitState)
+  ingressCommitState.privateAckPendingMask := selectedIngress.privateDelta.fragmentValid
+  ingressCommitState.transitionKind := selectedIngress.header.transitionKind
+  ingressCommitState.compactResult := selectedIngress.compactResult
+  ingressCommitState.faultClass := selectedIngress.faultClass
+  ingressCommitState.boundaryEntryValid := needsBoundary(selectedIngress)
+  ingressCommitState.boundaryEntryIndex := freeBoundaryIndex
+  // Registered fast-forward is an optional optimization and remains disabled.
+  ingressCommitState.forwardSlotValid := false.B
+
+  private val boundaryFormatter = Module(new RtBoundaryFormatter)
+  boundaryFormatter.io.projection := selectedIngress.boundaryProjection
+
+  private val finalCommit = io.commitStateRead
+  private val stageBoundary = actionFinalize &&
+    io.controlRead.phase === RtRequestPhase.CommitWait &&
+    finalCommit.privateAckPendingMask === 0.U &&
+    finalCommit.boundaryEntryValid
   private val finalControl = Wire(new RtRequestControlEntry(params.widths))
-  finalControl := stagedControl
-  finalControl.phase := MuxLookup(offer.header.transitionKind,
-    RtRequestPhase.Free)(Seq(
+  finalControl := io.controlRead
+  finalControl.phase := Mux(stageBoundary,
+    RtRequestPhase.BoundaryWait,
+    MuxLookup(finalCommit.transitionKind, RtRequestPhase.Free)(Seq(
       RtTransitionKind.NextTarget -> RtRequestPhase.Ready,
       RtTransitionKind.Boundary -> RtRequestPhase.PausedForSoftware,
       RtTransitionKind.Terminal -> RtRequestPhase.Free,
-      RtTransitionKind.Fault -> RtRequestPhase.Free
-    ))
+      RtTransitionKind.Fault -> RtRequestPhase.Free)))
 
-  io.controlWrite.valid := state === stageControl || state === commitControl
+  private val finalCommitState = Wire(new RtRequestCommitState(params.widths))
+  finalCommitState := Mux(stageBoundary, finalCommit,
+    0.U.asTypeOf(new RtRequestCommitState(params.widths)))
+  private val boundaryIndex = finalCommit.boundaryEntryIndex
+  when(stageBoundary) {
+    finalCommitState.publicAckPendingMask :=
+      boundaryEntries(boundaryIndex).boundaryFacts.pdsSectorValid
+  }
+
+  private val finalProducesCompletion = !stageBoundary &&
+    finalCommit.transitionKind =/= RtTransitionKind.NextTarget
+  io.completion.valid := actionFinalize && finalProducesCompletion &&
+    io.controlWrite.ready
+  io.completion.bits.requestControlIndex := finalIndex
+  io.completion.bits.hardwareWarpId := io.controlRead.hardwareWarpId
+  io.completion.bits.laneId := io.controlRead.laneId(params.laneIndexBits - 1, 0)
+  io.completion.bits.compactResult := finalCommit.compactResult
+  io.completion.bits.terminal :=
+    finalCommit.transitionKind === RtTransitionKind.Terminal ||
+      finalCommit.transitionKind === RtTransitionKind.Fault
+  io.completion.bits.faultClass := finalCommit.faultClass
+
+  private val finalizeCanWrite = !finalProducesCompletion || io.completion.ready
+  private val ackCanWrite = ackLegal
+  io.controlWrite.valid :=
+    (actionFinalize && finalizeCanWrite) ||
+      (actionAck && ackCanWrite) ||
+      actionIngress
   io.controlWrite.bits := 0.U.asTypeOf(io.controlWrite.bits)
-  io.controlWrite.bits.requestControlIndex := offer.header.requestControlIndex
-  io.controlWrite.bits.control := Mux(state === stageControl, stagedControl, finalControl)
-  io.controlWrite.bits.commitStateWriteEnable := state === stageControl
-  io.controlWrite.bits.commitState.privateAckPendingMask := offer.privateDelta.fragmentValid
-  io.controlWrite.bits.commitState.publicAckPendingMask :=
-    Mux(needsBoundary, offer.boundaryFacts.pdsSectorValid, 0.U)
-  io.controlWrite.bits.commitState.transitionKind := offer.header.transitionKind
-  io.controlWrite.bits.commitState.compactResult := offer.compactResult
-  io.controlWrite.bits.commitState.faultClass := offer.faultClass
-  io.controlWrite.bits.commitState.boundaryEntryValid := false.B
-  io.controlWrite.bits.commitState.forwardSlotValid := false.B
+  io.controlWrite.bits.requestControlIndex := Mux(actionFinalize, finalIndex,
+    Mux(actionAck, ackOwner, selectedIngress.header.requestControlIndex))
+  io.controlWrite.bits.control := Mux(actionFinalize, finalControl,
+    Mux(actionAck, io.controlRead, ingressStagedControl))
+  io.controlWrite.bits.commitStateWriteEnable := true.B
+  io.controlWrite.bits.commitState := Mux(actionFinalize, finalCommitState,
+    Mux(actionAck, updatedAckState, ingressCommitState))
+  controlFinalize.io.issue.ready := io.controlWrite.fire && actionFinalize
 
-  when(state === stageControl && io.controlWrite.fire) {
-    state := Mux(needsPublication, publishData, commitControl)
+  private val ingressReady = actionIngress && io.controlWrite.ready
+  faultIngress.io.out.ready := ingressReady && faultIngress.io.out.valid
+  normalIngress.io.out.ready := ingressReady && !faultIngress.io.out.valid
+
+  io.privateAck.ready := actionAck && selectPrivateAck &&
+    Mux(ackLegal, io.controlWrite.ready, !faultValid)
+  io.boundaryAck.ready := actionAck && !selectPrivateAck &&
+    Mux(ackLegal, io.controlWrite.ready, !faultValid)
+
+  when(actionAck && !ackLegal && !faultValid) {
+    val invalidAckFire = Mux(selectPrivateAck,
+      io.privateAck.valid && io.privateAck.ready,
+      io.boundaryAck.valid && io.boundaryAck.ready)
+    when(invalidAckFire) {
+      fault := 0.U.asTypeOf(fault)
+      fault.cause := "h08".U
+      faultValid := true.B
+    }
   }
 
-  io.publication.valid := state === publishData
-  io.publication.bits.ownerRequestIndex := offer.header.requestControlIndex
-  io.publication.bits.privateDelta := offer.privateDelta
-  io.publication.bits.boundaryFactsValid := offer.header.boundaryFactsValid
-  io.publication.bits.boundaryFacts := offer.boundaryFacts
-  when(io.publication.fire) {
-    state := waitPublicationAck
+  when(io.controlWrite.fire) {
+    when(actionIngress) {
+      val owner = selectedIngress.header.requestControlIndex
+      assert((selectedResume &&
+        io.controlRead.phase === RtRequestPhase.PausedForSoftware) ||
+        (!selectedResume && (io.controlRead.phase === RtRequestPhase.Executing ||
+        (io.controlRead.phase === RtRequestPhase.OperandWait &&
+          selectedIngress.header.resultKind === RtResultKind.FaultValue.U))))
+      assert(RtResultKind.isLegalOffer(
+        selectedIngress.header.producerKind,
+        selectedIngress.header.resultKind,
+        selectedIngress.header.transitionKind))
+      assert(RtPrivateUpdateKind.isLegal(selectedIngress.header.privateUpdateKind))
+      when(needsPrivate(selectedIngress)) {
+        commitValid(freeCommitIndex) := true.B
+        commitEntries(freeCommitIndex).ownerRequestIndex := owner
+        commitEntries(freeCommitIndex).privateSlotAddress := io.controlRead.privateSlotAddress
+        commitEntries(freeCommitIndex).privateDelta := selectedIngress.privateDelta
+      }
+      when(needsBoundary(selectedIngress)) {
+        boundaryValid(freeBoundaryIndex) := true.B
+        boundaryArmed(freeBoundaryIndex) := false.B
+        boundaryEntries(freeBoundaryIndex).ownerRequestIndex := owner
+        boundaryEntries(freeBoundaryIndex).boundaryFacts := boundaryFormatter.io.facts
+      }
+      when(!needsPrivate(selectedIngress)) {
+        controlReadyMask := controlReadyMask.bitSet(owner, true.B)
+      }
+    }.elsewhen(actionAck) {
+      val nextPendingEmpty = Mux(selectPrivateAck,
+        updatedAckState.privateAckPendingMask === 0.U,
+        updatedAckState.publicAckPendingMask === 0.U)
+      when(nextPendingEmpty) {
+        controlReadyMask := controlReadyMask.bitSet(ackOwner, true.B)
+      }
+    }.elsewhen(actionFinalize) {
+      controlReadyMask := controlReadyMask.bitSet(finalIndex, false.B)
+      when(stageBoundary) {
+        assert(boundaryValid(boundaryIndex) && !boundaryArmed(boundaryIndex),
+          "RT boundary entry must remain reserved until private commit completes")
+        boundaryArmed(boundaryIndex) := true.B
+      }
+    }
   }
 
-  io.publicationAck.ready := state === waitPublicationAck
-  when(io.publicationAck.fire) {
-    assert(io.publicationAck.bits === offer.header.requestControlIndex,
-      "RT publication ACK must preserve the fixed request owner")
-    state := commitControl
-  }
-
-  private val producesCompletion =
-    offer.header.transitionKind =/= RtTransitionKind.NextTarget
-  when(state === commitControl && io.controlWrite.fire) {
-    state := Mux(producesCompletion, emitCompletion, idle)
-  }
-
-  io.completion.valid := state === emitCompletion
-  io.completion.bits.requestControlIndex := offer.header.requestControlIndex
-  io.completion.bits.hardwareWarpId := control.hardwareWarpId
-  io.completion.bits.laneId := control.laneId(params.laneIndexBits - 1, 0)
-  io.completion.bits.compactResult := offer.compactResult
-  io.completion.bits.terminal := offer.header.transitionKind === RtTransitionKind.Terminal ||
-    offer.header.transitionKind === RtTransitionKind.Fault
-  io.completion.bits.faultClass := offer.faultClass
-  when(io.completion.fire) {
-    state := idle
+  when(actionFinalize) {
+    assert(io.controlRead.phase === RtRequestPhase.CommitWait ||
+      io.controlRead.phase === RtRequestPhase.BoundaryWait)
+    assert(Mux(io.controlRead.phase === RtRequestPhase.CommitWait,
+      finalCommit.privateAckPendingMask === 0.U,
+      finalCommit.publicAckPendingMask === 0.U))
   }
 }

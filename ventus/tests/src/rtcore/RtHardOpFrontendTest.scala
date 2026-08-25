@@ -30,6 +30,7 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
+    val resumeRequest = Decoupled(new RtResumeRequest(params))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
     val readyMask = Output(Vec(4, UInt(params.requestEntryCount.W)))
     val freeMask = Output(UInt(params.requestEntryCount.W))
@@ -60,6 +61,7 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   io.traverseWriteback <> frontend.io.traverseWriteback
   io.releaseCompletion <> frontend.io.releaseCompletion
   io.protocolFault <> frontend.io.protocolFault
+  io.resumeRequest <> frontend.io.resumeRequest
   io.resident := frontend.io.resident
   io.readyMask := store.io.readyMask
   io.freeMask := store.io.freeMask
@@ -107,6 +109,7 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.traverseWriteback.ready.poke(false.B)
     dut.io.releaseCompletion.ready.poke(false.B)
     dut.io.protocolFault.ready.poke(false.B)
+    dut.io.resumeRequest.ready.poke(true.B)
   }
 
   private def sendHeader(
@@ -172,17 +175,17 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       sendHeader(dut, RtHardOp.Traverse, mask = 0x05, destination = 9, pc = 0x80)
       sendBeat(dut, RtIssueAddressKind.Pds, 0x05,
         Seq(0x8000, 0, 0x8300, 0).map(BigInt(_)))
-      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      dut.io.readyMask(RtTarget.FrontierControlValue).expect(0.U)
       sendBeat(dut, RtIssueAddressKind.Private, 0x05,
         Seq(0x1000, 0, 0x1100, 0).map(BigInt(_)))
 
-      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      dut.io.readyMask(RtTarget.FrontierControlValue).expect(0.U)
       dut.clock.step(4)
       val request0 = dut.io.resident(0).laneRequestIndex(0).peek().litValue
       val request2 = dut.io.resident(0).laneRequestIndex(2).peek().litValue
       assert(request0 != request2)
       val expectedReady = (BigInt(1) << request0.toInt) | (BigInt(1) << request2.toInt)
-      dut.io.readyMask(RtTarget.NodeValue).expect(expectedReady.U)
+      dut.io.readyMask(RtTarget.FrontierControlValue).expect(expectedReady.U)
       dut.io.resident(0).state.expect(RtResidentState.Active)
       dut.io.resident(0).currentTraverseValid.expect(true.B)
       dut.io.resident(0).softwarePdsAddress(0).expect("h8000".U)
@@ -236,7 +239,7 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
 
       dut.io.protocolFault.valid.expect(true.B)
       dut.io.protocolFault.bits.cause.expect("h01".U)
-      dut.io.readyMask(RtTarget.NodeValue).expect(0.U)
+      dut.io.readyMask(RtTarget.FrontierControlValue).expect(0.U)
       dut.io.freeMask.expect("hff".U)
       dut.io.resident(0).state.expect(RtResidentState.Unbound)
     }

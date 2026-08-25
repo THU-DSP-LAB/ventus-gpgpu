@@ -15,6 +15,7 @@ import chisel3._
 import chisel3.util._
 import top.parameters._
 import gvm._
+import rtcore._
 
 class ICachePipeReq_np extends Bundle {
   val addr = UInt(32.W)
@@ -93,7 +94,21 @@ class pipe() extends Module{
   val mul=Module(new vMULv2(num_thread,num_lane))
   val tensorcore=Module(new vTCexe)
   val lsu2wb=Module(new LSU2WB)
-  val wb=Module(new Writeback(6,7))
+  val wb=Module(new Writeback(6,8))
+  val rtParams = RtCoreParams(
+    requestEntryCount = num_warp * num_thread,
+    warpCount = num_warp,
+    laneCount = num_thread,
+    destinationVregBits = regidx_width + regext_width)
+  val rtBoundaryParams = RtSharedLsuBoundaryParams(rtParams)
+  val rtAdapter = Module(new RtShaderCoreAdapter(rtParams))
+  val rtCore = Module(new RtProductionCore(rtParams))
+  val rtPrivatePort = Module(new RtCurrentVentusSharedMemoryPort(rtBoundaryParams))
+  val rtGlobalPort = Module(new RtCurrentVentusDCachePort(rtBoundaryParams))
+
+  private val rtPlacementValid = RegInit(VecInit(Seq.fill(num_warp)(false.B)))
+  private val rtPrivateRegionBase = RegInit(VecInit(Seq.fill(num_warp)(0.U(32.W))))
+  private val rtPrivateRegionLimit = RegInit(VecInit(Seq.fill(num_warp)(0.U(32.W))))
 
   val inst_cnt_xv = RegInit(VecInit(0.U(32.W), 0.U(32.W)))
   if(INST_CNT_2){
@@ -175,6 +190,14 @@ class pipe() extends Module{
   warp_sche.io.scoreboard_busy:=scoreboardBusy
 
   csrfile.io.CTA2csr:=warp_sche.io.CTA2csr
+  when(warp_sche.io.CTA2csr.valid) {
+    val warp = warp_sche.io.CTA2csr.bits.wid
+    val regionBase = Cat(LDS_BASE.U(32.W)(31, LDS_ID_WIDTH + 1),
+      warp_sche.io.CTA2csr.bits.CTAdata.dispatch2cu_lds_base_dispatch)
+    rtPlacementValid(warp) := true.B
+    rtPrivateRegionBase(warp) := regionBase
+    rtPrivateRegionLimit(warp) := regionBase + sharemem_size.U
+  }
   val init_thread_mask = (1.U(num_thread.W) << warp_sche.io.CTA2csr.bits.CTAdata.dispatch2cu_wf_size_dispatch).asUInt - 1.U
   simt_stack.io.initMask.valid := warp_sche.io.CTA2csr.valid
   simt_stack.io.initMask.bits.warp_id := warp_sche.io.CTA2csr.bits.wid
@@ -234,7 +257,7 @@ class pipe() extends Module{
   io.icache_rsp.ready:=ibuffer.io.in.ready
 
   //val ibuffer_ready=Wire(Vec(num_warp,Bool()))
-  warp_sche.io.exe_busy:= VecInit(Seq.fill(num_warp)(false.B)).asUInt //~ibuffer_ready.asUInt
+  warp_sche.io.exe_busy := rtAdapter.io.hardOpBusyMask
 
   for (i <- 0 until num_warp) {
     ibuffer2issue.io.in(i).bits:=ibuffer.io.out(i).bits
@@ -391,11 +414,7 @@ class pipe() extends Module{
 
   issueV.io.out_vALU<>valu.io.in
   issueX.io.out_vALU.ready := false.B
-  // The V5 carrier and the current-Ventus SharedMemory/L1D port adapters are
-  // implemented independently.  Issue remains fail-closed here until the
-  // production RtCore top connects operand fetch, compute/commit, writeback,
-  // and those adapters; it no longer waits for a future four-subcore LSU.
-  issueV.io.out_RT.ready := false.B
+  rtAdapter.io.in <> issueV.io.out_RT
   issueX.io.out_RT.ready := false.B
   issueV.io.out_LSU<>lsu.io.lsu_req
   issueX.io.out_LSU.ready := false.B
@@ -431,11 +450,44 @@ class pipe() extends Module{
   tensorcore.io.rm := csrfile.io.rm(2)
   csrfile.io.rm_wid(2):=tensorcore.io.in.bits.ctrl.wid
 
-  lsu.io.dcache_rsp<>io.dcache_rsp
-  lsu.io.dcache_req<>io.dcache_req
   lsu.io.lsu_rsp<>lsu2wb.io.lsu_rsp
-  lsu.io.shared_rsp<>io.shared_rsp
-  lsu.io.shared_req<>io.shared_req
+
+  rtGlobalPort.io.normalRequest <> lsu.io.dcache_req
+  lsu.io.dcache_rsp <> rtGlobalPort.io.normalResponse
+  io.dcache_req <> rtGlobalPort.io.memoryRequest
+  rtGlobalPort.io.memoryResponse <> io.dcache_rsp
+  rtPrivatePort.io.normalRequest <> lsu.io.shared_req
+  lsu.io.shared_rsp <> rtPrivatePort.io.normalResponse
+  io.shared_req <> rtPrivatePort.io.memoryRequest
+  rtPrivatePort.io.memoryResponse <> io.shared_rsp
+
+  rtCore.io.privateRequest <> rtPrivatePort.io.logicalRequest
+  rtCore.io.privateResponse <> rtPrivatePort.io.logicalResponse
+  rtCore.io.globalRequest <> rtGlobalPort.io.logicalRequest
+  rtCore.io.globalResponse <> rtGlobalPort.io.logicalResponse
+  rtCore.io.issueHeader <> rtAdapter.io.issueHeader
+  rtCore.io.issueLaneBeat <> rtAdapter.io.issueLaneBeat
+  rtAdapter.io.traverseWriteback <> rtCore.io.traverseWriteback
+  rtAdapter.io.releaseCompletion <> rtCore.io.releaseCompletion
+  rtAdapter.io.protocolFault <> rtCore.io.protocolFault
+  rtCore.io.fenceReady := lsu.io.fence_end.asBools
+  rtCore.io.placementValid := rtPlacementValid
+  rtCore.io.privateRegionBase := rtPrivateRegionBase
+  rtCore.io.privateRegionLimit := rtPrivateRegionLimit
+  val rtMemoryQuiescent = rtPrivatePort.io.outstandingMask === 0.U &&
+    rtGlobalPort.io.outstandingMask === 0.U
+  rtCore.io.ownersQuiescent.foreach(_ := rtMemoryQuiescent)
+
+  rtAdapter.io.releaseRetire.ready := true.B
+  rtAdapter.io.faultToWarp.ready := true.B
+  when(rtAdapter.io.faultToWarp.valid) {
+    assert(false.B, "RT protocol fault reached the current fail-closed warp sink")
+  }
+  rtPrivatePort.io.protocolFault.ready := true.B
+  rtGlobalPort.io.protocolFault.ready := true.B
+  when(rtPrivatePort.io.protocolFault.valid || rtGlobalPort.io.protocolFault.valid) {
+    assert(false.B, "RT memory outstanding ownership protocol fault")
+  }
 
   wb.io.in_x(0)<>alu.io.out
   wb.io.in_x(1)<>fpu.io.out_x
@@ -450,6 +502,7 @@ class pipe() extends Module{
   wb.io.in_v(4)<>mul.io.out_v
   wb.io.in_v(5)<>tensorcore.io.out_v
   wb.io.in_v(6)<>csrfile.io.out_v
+  wb.io.in_v(7) <> rtAdapter.io.vectorWriteback
 
   val activeCycles = RegInit(0.U(64.W))
   val totalScalarIssued = RegInit(0.U(64.W))

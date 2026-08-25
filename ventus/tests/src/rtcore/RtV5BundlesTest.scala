@@ -63,6 +63,16 @@ class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
     assert((new RtResidentWarpRecord(coreParams)).getWidth == 2507)
     assert((new RtTraverseWriteback(coreParams)).getWidth == 1099)
     assert((new RtReleaseCompletion(coreParams)).getWidth == 35)
+    assert((new RtRequestCommitState(coreParams.widths)).getWidth == 63)
+    assert((new RtResultRouteContext(coreParams)).getWidth == 132)
+    assert((new RtNodeUnitResult(coreParams)).getWidth == 958)
+    assert((new RtPrimitiveUnitResult(coreParams)).getWidth == 682)
+    assert((new RtInstanceUnitResult(coreParams)).getWidth == 834)
+    assert((new RtOperandFaultResult(coreParams)).getWidth == 250)
+    assert((new RtBoundaryProjection).getWidth == 577)
+    assert((new RtTransitionOffer(coreParams)).getWidth == 1829)
+    assert((new RtCommitDataEntry(coreParams)).getWidth == 1196)
+    assert((new RtBoundaryDataEntry(coreParams)).getWidth == 910)
   }
 
   "stack control packs fields into the frozen bit positions" in {

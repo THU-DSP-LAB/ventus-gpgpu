@@ -35,6 +35,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     val controlReadIndex = Output(UInt(params.widths.requestIndexBits.W))
     val controlRead = Input(new RtRequestControlEntry(params.widths))
     val controlWrite = Decoupled(new RtRequestControlStoreWrite(storeParams))
+    val resumeRequest = Decoupled(new RtResumeRequest(params))
 
     val completion = Flipped(Decoupled(new RtLaneCompletion(params)))
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
@@ -73,6 +74,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   io.releaseCompletion.bits := releaseBits
   io.protocolFault.valid := faultValid
   io.protocolFault.bits := faultBits
+  io.resumeRequest.valid := false.B
+  io.resumeRequest.bits := 0.U.asTypeOf(io.resumeRequest.bits)
 
   private def zeroResident: RtResidentWarpRecord =
     0.U.asTypeOf(new RtResidentWarpRecord(params))
@@ -251,7 +254,10 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   initialControl.laneId := activeLane
   initialControl.privateSlotAddress := privateAddress(activeLane)
   initialControl.phase := RtRequestPhase.Initializing
-  initialControl.target := RtTarget.Node
+  // The frontend does not inspect private P0.  A first Frontier Control pass
+  // derives the actual root target from its canonical VTAS reference, so legal
+  // primitive and instance roots are not mislabeled as Node work.
+  initialControl.target := RtTarget.FrontierControl
   initialControl.stackControl := 1.U
   initialControl.frontierSlotClass.foreach(_ := RtTarget.Node)
 
@@ -328,15 +334,14 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     }
   }
 
-  private val resumedControl = Wire(new RtRequestControlEntry(params.widths))
-  resumedControl := io.controlRead
-  resumedControl.phase := RtRequestPhase.Ready
-
   when(state === resumePublish) {
     assert(remainingMask.orR)
-    driveControlWrite(activeLane,
-      residents(header.hardwareWarpId).laneRequestIndex(activeLane), resumedControl)
-    when(io.controlWrite.fire) {
+    io.resumeRequest.valid := true.B
+    io.resumeRequest.bits.requestControlIndex :=
+      residents(header.hardwareWarpId).laneRequestIndex(activeLane)
+    io.resumeRequest.bits.pdsAddress := pdsAddress(activeLane)
+    io.resumeRequest.bits.control := io.controlRead
+    when(io.resumeRequest.fire) {
       remainingMask := remainingMask.bitSet(activeLane, false.B)
       when(PopCount(remainingMask) === 1.U) {
         state := idle

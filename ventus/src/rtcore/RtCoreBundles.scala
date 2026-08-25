@@ -14,8 +14,11 @@ case class RtCoreParams(
   issueLanesPerBeat: Int = 8,
   destinationVregBits: Int = 8,
   bankCount: Int = 4,
+  commitEntryCount: Int = 16,
   boundaryEntryCount: Int = 16,
-  forwardSlotCount: Int = 32
+  forwardSlotCount: Int = 32,
+  stackQueueDepth: Int = 4,
+  publicationQueueDepth: Int = 4
 ) {
   require(requestEntryCount > 0)
   require(warpCount > 0)
@@ -24,6 +27,10 @@ case class RtCoreParams(
   require(destinationVregBits > 0)
   require(bankCount > 1 && (bankCount & (bankCount - 1)) == 0)
   require(requestEntryCount % bankCount == 0)
+  require(commitEntryCount > 0)
+  require(boundaryEntryCount > 0)
+  require(stackQueueDepth > 0)
+  require(publicationQueueDepth > 0)
 
   val widths: RtV5BundleWidths = RtV5BundleWidths.fromCounts(
     requestEntryCount,
@@ -114,6 +121,16 @@ class RtLaneCompletion(params: RtCoreParams) extends Bundle {
   val faultClass = UInt(8.W)
 }
 
+/** A validated matching resume handed from the hard-op frontend to the
+  * acquire engine.  The paused control snapshot is transient: lifecycle
+  * authority remains in RtRequestControlStore until Result Commit accepts the
+  * corresponding resume transition. */
+class RtResumeRequest(params: RtCoreParams) extends Bundle {
+  val requestControlIndex = UInt(params.widths.requestIndexBits.W)
+  val pdsAddress = UInt(32.W)
+  val control = new RtRequestControlEntry(params.widths)
+}
+
 class RtTraverseWriteback(params: RtCoreParams) extends Bundle {
   val hardwareWarpId = UInt(params.widths.warpIdBits.W)
   val destinationVreg = UInt(params.destinationVregBits.W)
@@ -130,15 +147,76 @@ class RtReleaseCompletion(params: RtCoreParams) extends Bundle {
 class RtComputeOperand(params: RtCoreParams) extends Bundle {
   val requestControlIndex = UInt(params.widths.requestIndexBits.W)
   val control = new RtRequestControlEntry(params.widths)
+  /** Raw 128-byte traversal-private line.  Only fragments named by the
+    * operation-slot contract are meaningful for a particular target. */
+  val privateData = UInt(1024.W)
+  /** Raw 128-byte VTAS line.  Primitive targets use only the low 64 bytes. */
+  val globalData = UInt(1024.W)
+  /** Optional second VTAS line.  Instance enter uses it for the referenced
+    * BLAS header so the compute unit never invents a root node reference. */
+  val auxiliaryData = UInt(1024.W)
+  /** Stable copy of the ordinary frontier entry popped at reservation. */
+  val selectedFrontierEntry = UInt(64.W)
+  // Retained as an explicit test/diagnostic carrier.  Production producers
+  // derive result kind and payload from privateData/globalData.
+  val diagnosticOverride = Bool()
   val resultKindCandidate = UInt(RtResultKind.width.W)
   val rawPayload = UInt(1024.W)
   val accessFault = Bool()
   val faultClass = UInt(8.W)
 }
 
-class RtTypedUnitResult(params: RtCoreParams) extends Bundle {
+/** Small operation context retained beside a producer-specific typed result.
+  *
+  * These fields are the route facts captured when the operation-slot owner is
+  * transferred to a compute unit.  They are not a second request authority:
+  * persistent state remains in private memory and lifecycle state remains in
+  * RtRequestControlStore.
+  */
+class RtResultRouteContext(params: RtCoreParams) extends Bundle {
+  val hardwareWarpId = UInt(params.widths.warpIdBits.W)
+  val laneId = UInt(params.laneIndexBits.W)
+  val postPopStackControl = UInt(RtStackControl.width.W)
+  val frontierSlotClass = Vec(6, UInt(RtTarget.width.W))
+  val selectedFrontierEntry = UInt(64.W)
+  val hotControlSnapshot = UInt(32.W)
+}
+
+/** Node has a 288-bit producer payload.  The frontier snapshot is retained
+  * only on this producer because NODE_MULTI_CHILD is the sole route that must
+  * merge new children with all pre-existing deferred work. */
+class RtNodeUnitResult(params: RtCoreParams) extends Bundle {
   val header = new RtUnitResultHeader(params.widths)
+  val context = new RtResultRouteContext(params)
+  val frontierSnapshot = UInt(384.W)
+  val recoveryFacts = new RtNodeRecoveryFacts
+  val payload = new RtNodeResultPayload
+  val faultFacts = UInt(104.W)
+}
+
+/** Primitive results use their frozen 432-bit payload and never carry a Node
+  * or Instance payload overlay. */
+class RtPrimitiveUnitResult(params: RtCoreParams) extends Bundle {
+  val header = new RtUnitResultHeader(params.widths)
+  val context = new RtResultRouteContext(params)
+  val payload = new RtPrimitiveResultPayload
+  val faultFacts = UInt(104.W)
+}
+
+/** Enter (584 bit) and return (392 bit) are producer-qualified overlays on the
+  * Instance producer's 584-bit physical result port. */
+class RtInstanceUnitResult(params: RtCoreParams) extends Bundle {
+  val header = new RtUnitResultHeader(params.widths)
+  val context = new RtResultRouteContext(params)
   val payload = UInt(584.W)
+  val faultFacts = UInt(104.W)
+}
+
+/** Operation-slot access faults enter Result Commit without pretending that a
+  * compute producer executed. */
+class RtOperandFaultResult(params: RtCoreParams) extends Bundle {
+  val header = new RtUnitResultHeader(params.widths)
+  val context = new RtResultRouteContext(params)
   val faultFacts = UInt(104.W)
 }
 
@@ -155,19 +233,64 @@ class RtBoundaryFacts extends Bundle {
   val data = UInt(768.W)
 }
 
+object RtBoundaryProjectionKind {
+  val width = 3
+  val NoneValue = 0
+  val TriangleCandidateValue = 1
+  val ProceduralCandidateValue = 2
+  val CommittedTriangleValue = 3
+  val FaultValue = 4
+
+  def None: UInt = NoneValue.U(width.W)
+  def TriangleCandidate: UInt = TriangleCandidateValue.U(width.W)
+  def ProceduralCandidate: UInt = ProceduralCandidateValue.U(width.W)
+  def CommittedTriangle: UInt = CommittedTriangleValue.U(width.W)
+  def Fault: UInt = FaultValue.U(width.W)
+}
+
+/** Typed facts crossing Result Commit ingress.  This is not a preformatted
+  * public image: address offsets, sector masks and bytes are generated only by
+  * RtBoundaryFormatter after atomic BoundaryDataEntry reservation. */
+class RtBoundaryProjection extends Bundle {
+  val kind = UInt(RtBoundaryProjectionKind.width.W)
+  val pdsBaseAddress = UInt(32.W)
+  val primitive = new RtPrimitiveResultPayload
+  /** Producer-qualified traversal cause.  RtBoundaryFormatter maps this
+    * internal cause namespace to the software-visible S3 diagnostic class. */
+  val faultProducerKind = UInt(RtProducerKind.width.W)
+  val faultResultKind = UInt(RtResultKind.width.W)
+  val faultClass = UInt(8.W)
+  val faultOffendingReference = UInt(64.W)
+  val faultDetail = UInt(32.W)
+}
+
 class RtTransitionOffer(params: RtCoreParams) extends Bundle {
   val header = new RtTransitionOfferHeader(params.widths)
   val privateDelta = new RtPrivateDelta
-  val boundaryFacts = new RtBoundaryFacts
+  val boundaryProjection = new RtBoundaryProjection
   val compactResult = UInt(32.W)
   val faultClass = UInt(8.W)
 }
 
-class RtPublicationRequest(params: RtCoreParams) extends Bundle {
+class RtCommitDataEntry(params: RtCoreParams) extends Bundle {
   val ownerRequestIndex = UInt(params.widths.requestIndexBits.W)
+  val privateSlotAddress = UInt(32.W)
   val privateDelta = new RtPrivateDelta
-  val boundaryFactsValid = Bool()
+}
+
+class RtBoundaryDataEntry(params: RtCoreParams) extends Bundle {
+  val ownerRequestIndex = UInt(params.widths.requestIndexBits.W)
   val boundaryFacts = new RtBoundaryFacts
+}
+
+class RtPrivatePublicationAck(params: RtCoreParams) extends Bundle {
+  val ownerRequestIndex = UInt(params.widths.requestIndexBits.W)
+  val fragmentMask = UInt(4.W)
+}
+
+class RtBoundaryPublicationAck(params: RtCoreParams) extends Bundle {
+  val ownerRequestIndex = UInt(params.widths.requestIndexBits.W)
+  val sectorMask = UInt(6.W)
 }
 
 object RtMemDestinationKind {
@@ -175,6 +298,7 @@ object RtMemDestinationKind {
   val Operand = 0.U(width.W)
   val PrivateCommit = 1.U(width.W)
   val Boundary = 2.U(width.W)
+  val Resume = 3.U(width.W)
 }
 
 class RtMemReq128(params: RtCoreParams, destinationIndexBits: Int) extends Bundle {

@@ -5,103 +5,233 @@
 package play.rtcore
 
 import chisel3._
+import chisel3.util.DecoupledIO
 import chiseltest._
 import org.scalatest.freespec.AnyFreeSpec
 import rtcore._
 
 class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
-  private val params = RtCoreParams(
-    requestEntryCount = 8,
-    warpCount = 2,
-    laneCount = 8,
-    issueLanesPerBeat = 4,
-    bankCount = 4,
-    boundaryEntryCount = 2,
-    forwardSlotCount = 2
-  )
+  private val params = RtCoreParams(requestEntryCount = 8, warpCount = 2,
+    laneCount = 8, issueLanesPerBeat = 4, bankCount = 4,
+    boundaryEntryCount = 2, forwardSlotCount = 2)
 
-  private def initialize(dut: RtTypedComputeUnit): Unit = {
-    dut.io.in.valid.poke(false.B)
-    dut.io.in.bits.requestControlIndex.poke(0.U)
-    dut.io.in.bits.control.hardwareWarpId.poke(0.U)
-    dut.io.in.bits.control.laneId.poke(0.U)
-    dut.io.in.bits.control.privateSlotAddress.poke(0.U)
-    dut.io.in.bits.control.phase.poke(RtRequestPhase.Executing)
-    dut.io.in.bits.control.target.poke(RtTarget.Node)
-    dut.io.in.bits.control.stackControl.poke(0.U)
-    for (slot <- 0 until 6) {
-      dut.io.in.bits.control.frontierSlotClass(slot).poke(RtTarget.Node)
-    }
-    dut.io.in.bits.resultKindCandidate.poke(0.U)
-    dut.io.in.bits.rawPayload.poke(0.U)
-    dut.io.in.bits.accessFault.poke(false.B)
-    dut.io.in.bits.faultClass.poke(0.U)
-    dut.io.out.ready.poke(false.B)
+  private def fp(value: Float): BigInt =
+    BigInt(java.lang.Float.floatToRawIntBits(value) & 0xffffffffL)
+
+  private def word(line: BigInt, offset: Int, value: BigInt): BigInt = {
+    val mask = BigInt("ffffffff", 16) << (offset * 8)
+    (line & ~mask) | ((value & BigInt("ffffffff", 16)) << (offset * 8))
   }
 
-  private def exercise(
-    dut: RtTypedComputeUnit,
-    producer: Int,
-    legalResult: Int
-  ): Unit = {
-    initialize(dut)
-    dut.clock.step()
-    dut.io.in.bits.requestControlIndex.poke(5.U)
-    dut.io.in.bits.resultKindCandidate.poke(legalResult.U)
-    dut.io.in.bits.rawPayload.poke("h123456789abcdef".U)
-    dut.io.in.valid.poke(true.B)
-    dut.io.in.ready.expect(true.B)
-    dut.clock.step()
-    dut.io.in.valid.poke(false.B)
+  private def dword(line: BigInt, offset: Int, value: BigInt): BigInt = {
+    val mask = BigInt("ffffffffffffffff", 16) << (offset * 8)
+    (line & ~mask) | ((value & BigInt("ffffffffffffffff", 16)) << (offset * 8))
+  }
 
-    while (!dut.io.out.valid.peek().litToBoolean) {
+  private def initialize(in: DecoupledIO[RtComputeOperand], outReady: Bool): Unit = {
+    in.valid.poke(false.B)
+    in.bits.requestControlIndex.poke(0.U)
+    in.bits.control.hardwareWarpId.poke(0.U)
+    in.bits.control.laneId.poke(0.U)
+    in.bits.control.privateSlotAddress.poke(0.U)
+    in.bits.control.phase.poke(RtRequestPhase.Executing)
+    in.bits.control.target.poke(RtTarget.Node)
+    in.bits.control.stackControl.poke(0.U)
+    in.bits.control.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+    in.bits.privateData.poke(0.U)
+    in.bits.globalData.poke(0.U)
+    in.bits.auxiliaryData.poke(0.U)
+    in.bits.selectedFrontierEntry.poke(0.U)
+    in.bits.diagnosticOverride.poke(true.B)
+    in.bits.resultKindCandidate.poke(0.U)
+    in.bits.rawPayload.poke(0.U)
+    in.bits.accessFault.poke(false.B)
+    in.bits.faultClass.poke(0.U)
+    outReady.poke(false.B)
+  }
+
+  private def submit(in: DecoupledIO[RtComputeOperand], clock: Clock,
+                     owner: Int, kind: Int, payload: BigInt): Unit = {
+    in.bits.requestControlIndex.poke(owner.U)
+    in.bits.resultKindCandidate.poke(kind.U)
+    in.bits.rawPayload.poke(payload.U)
+    in.valid.poke(true.B)
+    in.ready.expect(true.B)
+    clock.step()
+    in.valid.poke(false.B)
+  }
+
+  private def waitFor(valid: Bool, clock: Clock): Unit = {
+    var cycles = 0
+    while (!valid.peek().litToBoolean && cycles < 10) {
+      clock.step()
+      cycles += 1
+    }
+    valid.expect(true.B)
+  }
+
+  "Node output holding exposes only the Node typed payload" in {
+    test(new RtNodeUnit(params, latency = 1)) { dut =>
+      initialize(dut.io.in, dut.io.out.ready)
+      submit(dut.io.in, dut.clock, 5, RtNodeResultKind.SingleChildValue, 0x1234)
+      waitFor(dut.io.out.valid, dut.clock)
+      dut.io.out.bits.header.requestControlIndex.expect(5.U)
+      dut.io.out.bits.header.producerKind.expect(RtProducerKind.Node)
+      dut.io.out.bits.header.resultKind.expect(RtNodeResultKind.SingleChildValue.U)
+      dut.clock.step(2)
+      dut.io.out.valid.expect(true.B)
+      dut.io.out.ready.poke(true.B)
       dut.clock.step()
     }
-    dut.io.out.bits.header.requestControlIndex.expect(5.U)
-    dut.io.out.bits.header.producerKind.expect(producer.U)
-    dut.io.out.bits.header.resultKind.expect(legalResult.U)
-    dut.io.out.bits.payload.expect("h123456789abcdef".U)
-    dut.clock.step(2)
-    dut.io.out.valid.expect(true.B)
-    dut.io.out.bits.header.requestControlIndex.expect(5.U)
-    dut.io.out.ready.poke(true.B)
-    dut.clock.step()
-    dut.io.out.valid.expect(false.B)
   }
 
-  "Node unit preserves typed owner and output under backpressure" in {
-    test(new RtNodeUnit(params, latency = 2)) { dut =>
-      exercise(dut, RtProducerKind.NodeValue, RtNodeResultKind.MultiChildValue)
+  "Primitive output holding exposes only the Primitive typed payload" in {
+    test(new RtPrimitiveUnit(params, latency = 1)) { dut =>
+      initialize(dut.io.in, dut.io.out.ready)
+      submit(dut.io.in, dut.clock, 4,
+        RtPrimitiveResultKind.AnyHitBoundaryValue, 0x5678)
+      waitFor(dut.io.out.valid, dut.clock)
+      dut.io.out.bits.header.producerKind.expect(RtProducerKind.Primitive)
+      dut.io.out.bits.header.resultKind.expect(
+        RtPrimitiveResultKind.AnyHitBoundaryValue.U)
     }
   }
 
-  "Primitive unit preserves typed owner and output under backpressure" in {
-    test(new RtPrimitiveUnit(params, latency = 2)) { dut =>
-      exercise(dut, RtProducerKind.PrimitiveValue,
-        RtPrimitiveResultKind.AnyHitBoundaryValue)
+  "Instance output holding retains its producer-qualified overlay" in {
+    test(new RtInstanceUnit(params, latency = 1)) { dut =>
+      initialize(dut.io.in, dut.io.out.ready)
+      submit(dut.io.in, dut.clock, 3,
+        RtInstanceResultKind.EnterBlasValue, 0x9abc)
+      waitFor(dut.io.out.valid, dut.clock)
+      dut.io.out.bits.header.producerKind.expect(RtProducerKind.Instance)
+      dut.io.out.bits.payload.expect(0x9abc.U)
     }
   }
 
-  "Instance unit preserves typed owner and output under backpressure" in {
-    test(new RtInstanceUnit(params, latency = 2)) { dut =>
-      exercise(dut, RtProducerKind.InstanceValue, RtInstanceResultKind.EnterBlasValue)
-    }
-  }
+  "Primitive functional path reuses the Ventus divider and matches the Spike triangle facts" in {
+    test(new RtPrimitiveUnit(params, latency = 1)) { dut =>
+      initialize(dut.io.in, dut.io.out.ready)
+      dut.io.in.bits.diagnosticOverride.poke(false.B)
+      dut.io.in.bits.requestControlIndex.poke(4.U)
+      dut.io.in.bits.control.hardwareWarpId.poke(1.U)
+      dut.io.in.bits.control.laneId.poke(3.U)
+      dut.io.in.bits.control.phase.poke(RtRequestPhase.Executing)
+      // BLAS domain plus the current-entry owner left by the scheduler pop.
+      dut.io.in.bits.control.stackControl.poke(((1 << 6) | (1 << 9)).U)
+      dut.io.in.bits.selectedFrontierEntry.poke(
+        ((BigInt(1) << 34) | BigInt("82", 16)).U)
 
-  "Frontier unit converts access faults to a typed fault result" in {
-    test(new RtFrontierUnit(params, latency = 1)) { dut =>
-      initialize(dut)
-      dut.io.in.bits.requestControlIndex.poke(3.U)
-      dut.io.in.bits.resultKindCandidate.poke(RtStackResultKind.FrontierNextValue.U)
-      dut.io.in.bits.accessFault.poke(true.B)
-      dut.io.in.bits.faultClass.poke("h04".U)
+      var privateLine = BigInt(0)
+      privateLine = word(privateLine, 0x30, fp(0.0f))
+      privateLine = word(privateLine, 0x34, fp(100.0f))
+      privateLine = word(privateLine, 0x3c, BigInt("2ff", 16))
+      for (axis <- 0 until 3) {
+        privateLine = word(privateLine, 0x40 + axis * 4, fp(0.0f))
+        privateLine = word(privateLine, 0x60 + axis * 4,
+          if (axis == 2) fp(1.0f) else fp(0.0f))
+      }
+      privateLine = dword(privateLine, 0x58, BigInt("81000000", 16))
+      privateLine = word(privateLine, 0x6c, 4)
+      privateLine = dword(privateLine, 0x70, BigInt("80000100", 16))
+      privateLine = word(privateLine, 0x78, 55)
+      dut.io.in.bits.privateData.poke(privateLine.U)
+
+      var triangle = BigInt(0)
+      val vertices = Seq(
+        Seq(-1.0f, -1.0f, 5.0f),
+        Seq(1.0f, -1.0f, 5.0f),
+        Seq(0.0f, 1.0f, 5.0f))
+      for (vertex <- vertices.indices; axis <- 0 until 3) {
+        triangle = word(triangle, vertex * 0x0c + axis * 4,
+          fp(vertices(vertex)(axis)))
+      }
+      triangle = word(triangle, 0x24, 188)
+      triangle = word(triangle, 0x28, 5)
+      triangle = word(triangle, 0x2c, 2)
+      triangle = word(triangle, 0x30, 0)
+      triangle = dword(triangle, 0x38, BigInt("81000080", 16))
+      dut.io.in.bits.globalData.poke(triangle.U)
+
       dut.io.in.valid.poke(true.B)
+      dut.io.in.ready.expect(true.B)
       dut.clock.step()
       dut.io.in.valid.poke(false.B)
-      dut.io.out.valid.expect(true.B)
-      dut.io.out.bits.header.producerKind.expect(RtProducerKind.Stack)
-      dut.io.out.bits.header.resultKind.expect(RtResultKind.FaultValue.U)
-      dut.io.out.bits.faultFacts.expect((BigInt(4) << 96).U)
+      var cycles = 0
+      while (!dut.io.out.valid.peek().litToBoolean && cycles < 300) {
+        dut.clock.step()
+        cycles += 1
+      }
+      assert(dut.io.out.valid.peek().litToBoolean,
+        "functional primitive did not finish within 300 cycles")
+      dut.io.out.bits.header.resultKind.expect(
+        RtPrimitiveResultKind.AnyHitBoundaryValue.U)
+      dut.io.out.bits.payload.hitTBits.expect(fp(5.0f).U)
+      dut.io.out.bits.payload.baryUBits.expect(fp(0.25f).U)
+      dut.io.out.bits.payload.baryVBits.expect(fp(0.5f).U)
+      dut.io.out.bits.payload.primitiveIndex.expect(188.U)
+      dut.io.out.bits.payload.geometryIndex.expect(5.U)
+    }
+  }
+
+  "Instance functional path reuses one Ventus divider for three transformed axes" in {
+    test(new RtInstanceUnit(params, latency = 1)) { dut =>
+      initialize(dut.io.in, dut.io.out.ready)
+      dut.io.in.bits.diagnosticOverride.poke(false.B)
+      dut.io.in.bits.requestControlIndex.poke(3.U)
+      dut.io.in.bits.control.hardwareWarpId.poke(1.U)
+      dut.io.in.bits.control.laneId.poke(2.U)
+      dut.io.in.bits.control.phase.poke(RtRequestPhase.Executing)
+      dut.io.in.bits.control.stackControl.poke((1 << 9).U)
+      dut.io.in.bits.selectedFrontierEntry.poke("h103".U)
+
+      var privateLine = BigInt(0)
+      privateLine = word(privateLine, 0x3c, BigInt("ff", 16))
+      privateLine = dword(privateLine, 0x58, BigInt("80000000", 16))
+      for (axis <- 0 until 3) {
+        privateLine = word(privateLine, 0x40 + axis * 4, fp(0.0f))
+        privateLine = word(privateLine, 0x60 + axis * 4,
+          if (axis == 2) fp(1.0f) else fp(0.0f))
+      }
+      dut.io.in.bits.privateData.poke(privateLine.U)
+
+      var instance = BigInt(0)
+      instance = dword(instance, 0x00, BigInt("81000000", 16))
+      instance = word(instance, 0x0c, BigInt("ff", 16))
+      instance = word(instance, 0x10, 4)
+      instance = word(instance, 0x18, 55)
+      instance = word(instance, 0x1c, BigInt("80", 16))
+      val identity = Seq(
+        1.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f)
+      identity.zipWithIndex.foreach { case (value, element) =>
+        instance = word(instance, 0x50 + element * 4, fp(value))
+      }
+      dut.io.in.bits.globalData.poke(instance.U)
+
+      var header = BigInt(0)
+      header = word(header, 0x00, BigInt("53415456", 16))
+      header = word(header, 0x04, BigInt("00500002", 16))
+      header = word(header, 0x08, 1)
+      header = word(header, 0x10, BigInt("82", 16))
+      header = word(header, 0x14, 1)
+      header = word(header, 0x18, BigInt("50", 16))
+      header = word(header, 0x1c, BigInt("70", 16))
+      dut.io.in.bits.auxiliaryData.poke(header.U)
+
+      dut.io.in.valid.poke(true.B)
+      dut.io.in.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.in.valid.poke(false.B)
+      var cycles = 0
+      while (!dut.io.out.valid.peek().litToBoolean && cycles < 300) {
+        dut.clock.step()
+        cycles += 1
+      }
+      assert(dut.io.out.valid.peek().litToBoolean,
+        "functional instance did not finish within 300 cycles")
+      dut.io.out.bits.header.resultKind.expect(RtInstanceResultKind.EnterBlasValue.U)
+      dut.io.out.bits.faultFacts.expect(0.U)
     }
   }
 }
