@@ -35,12 +35,13 @@ import MemboxS.SimpleTest.x
     val a_mask = Vec(dcache_BlockWords, UInt(BytesOfWord.W))
   }
 
-  class AtomicReq(implicit p:Parameters) extends DCacheBundle{
+  class AtomicReq(sourceBits: Int)(implicit p:Parameters) extends DCacheBundle{
     val a_addr = UInt(memReqLen.W)
     val a_mask = Vec(dcache_BlockWords, UInt(BytesOfWord.W))
     val a_data = UInt(xLen.W)
     val a_opcode = UInt(3.W)
     val a_param = UInt(3.W)
+    val a_source = UInt(sourceBits.W)
 
   def computeAtomicResult(newData: UInt): UInt = {
     val result = Wire(UInt(xLen.W))
@@ -131,45 +132,57 @@ class nxtPtrGen (depth_tab: Int) extends Module{
   io.nxtPtr := PriorityEncoder(validEntryw)
 }
 
-class inFlightWrite(implicit p:Parameters) extends DCacheModule{
+class inFlightWrite(sourceBits: Int, depth: Int)(implicit p:Parameters) extends DCacheModule{
+  require(depth > 0)
   val io = IO(new Bundle() {
     val setEntry = Flipped(Valid(new ReqAddr)) //write req
+    val setSource = Input(UInt(sourceBits.W))
     val setEntryisSC = Input(Bool())
-    val SetIdx   = Output(UInt(InfWriteEntryBits.W))
     val checkEntry = Input(new ReqAddr) //LR req
-    val remvEntry = Flipped(Valid(UInt(InfWriteEntryBits.W))) // write rsp
+    val remvSource = Flipped(Valid(UInt(sourceBits.W))) // write rsp
+    val remvSourceFound = Output(Bool())
     val remvEntryisSC = Output(Bool())
     val conflict = Output(Bool())
     val full = Output(Bool())
   })
-  val infTab = Mem(NInfWriteEntry, UInt(memReqLen.W))
-  val infTabValid = RegInit(VecInit(Seq.fill(NInfWriteEntry)(false.B)))
-  val infTabisSC = RegInit(VecInit(Seq.fill(NInfWriteEntry)(false.B)))
-  val wrPtr = RegInit(0.U(InfWriteEntryBits.W))
-  val isMatch = Wire(Vec(NInfWriteEntry, Bool()))
-  val wrPtrn = Wire(UInt((log2Ceil(NInfWriteEntry)).W))
-  val PtrGen = Module(new nxtPtrGen(NInfWriteEntry))
-  PtrGen.io.validEntry := infTabValid
-  PtrGen.io.curPtr := wrPtr
-  wrPtrn := PtrGen.io.nxtPtr
-  io.full := infTabValid.reduce(_ & _)
+  val infTab = Mem(depth, UInt(memReqLen.W))
+  val infTabValid = RegInit(VecInit(Seq.fill(depth)(false.B)))
+  val infTabisSC = RegInit(VecInit(Seq.fill(depth)(false.B)))
+  val infTabSource = Reg(Vec(depth, UInt(sourceBits.W)))
+  val isMatch = Wire(Vec(depth, Bool()))
+  val removeMatch = VecInit((0 until depth).map { i =>
+    infTabValid(i) && infTabSource(i) === io.remvSource.bits
+  })
+  val removeMatchOH = PriorityEncoderOH(removeMatch.asUInt)
+  val removeOH = Mux(io.remvSource.valid, removeMatchOH, 0.U)
+  val setIdx = PriorityEncoder(~infTabValid.asUInt)
+  io.full := infTabValid.asUInt.andR
   val i = 0
-  for (i <- 0 until NInfWriteEntry) {
+  for (i <- 0 until depth) {
     isMatch(i) := (io.checkEntry.a_addr === infTab(i)) && infTabValid(i)
   }
   io.conflict := isMatch.reduce(_ | _)
+  io.remvSourceFound := removeMatch.asUInt.orR
+  io.remvEntryisSC := Mux(io.remvSourceFound,
+    Mux1H(removeMatchOH, infTabisSC), false.B)
+
+  for (i <- 0 until depth) {
+    when(removeOH(i)) {
+      infTabValid(i) := false.B
+    }
+    when(io.setEntry.valid && setIdx === i.U) {
+      infTab(i) := io.setEntry.bits.a_addr
+      infTabValid(i) := true.B
+      infTabisSC(i) := io.setEntryisSC
+      infTabSource(i) := io.setSource
+    }
+  }
   when(io.setEntry.valid){
-    infTab(wrPtr) := io.setEntry.bits.a_addr
-    infTabValid(wrPtr) := true.B
-    infTabisSC(wrPtr) := io.setEntryisSC
-    wrPtr := wrPtrn
+    assert(!io.full, "AtomicUnit in-flight write table accepted a write without a free entry")
+    assert(!VecInit((0 until depth).map { i =>
+      infTabValid(i) && infTabSource(i) === io.setSource
+    }).asUInt.orR, "AtomicUnit observed two in-flight core writes with the same architectural source")
   }
-  when(io.remvEntry.valid){
-      infTabValid(io.remvEntry.bits) := false.B
-      wrPtr := wrPtr
-  }
-  io.remvEntryisSC := infTabisSC(io.remvEntry.bits) && infTabValid(io.remvEntry.bits)
-  io.SetIdx := wrPtr
 }
 
 object atomicALUCtl {
@@ -202,7 +215,14 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   val state = RegInit(idle)
   val nextState = Wire(UInt(2.W))
   // modules
-  val InfTab = Module(new inFlightWrite)
+  // Each DCache reserves its final WSHR for an internal dirty writeback, so
+  // at most NWshrEntry-1 ordinary writes per SM can be in flight.  The shared
+  // table must cover that producer-side bound; otherwise its backpressure can
+  // strand the internal writeback behind an ordinary request in the upstream
+  // launch/FIFO path.  NInfWriteEntry remains the configured minimum.
+  private val maxOrdinaryWrites = params_in.micro.num_sm * math.max(NWshrEntry - 1, 1)
+  private val infWriteDepth = math.max(NInfWriteEntry, maxOrdinaryWrites)
+  val InfTab = Module(new inFlightWrite(params_in.source_bits, infWriteDepth))
   val ResTab = Module(new ResTable)
 
   val LRhitInfWrite = Wire(Bool())
@@ -218,7 +238,7 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   val InfWriteRmvValid = Wire(Bool())
   val atomicReqValid = Wire(Bool())
   val memRspAtomicReady = Wire(Bool())
-  val atomicReq = Reg(new AtomicReq)
+  val atomicReq = Reg(new AtomicReq(params_in.source_bits))
   val atomicL2Req = Wire(new TLBundleA_lite_custom(params_in))
   val atomicRspValid = Wire(Bool())
   val atomicL1Rsp = Wire(new TLBundleD_lite_plus(params_in))
@@ -241,7 +261,8 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
     (req.opcode === TLAOp_Logic)     // Logical AMO
   }
   def isAtomicResponse(resp: TLBundleD_lite_plus_custom): Bool = {
-    (resp.source.head(2) === "b11".U)
+    (state =/= idle) &&
+      (resp.source(params_in.source_bits - 1, 0) === atomicReq.a_source)
   }
 
   a_source_up := 0.U
@@ -270,8 +291,9 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   InfTab.io.setEntry.bits.a_addr := io.L12ATUmemReq.bits.address
   InfTab.io.setEntry.bits.a_mask := io.L12ATUmemReq.bits.mask.asTypeOf(Vec(dcache_BlockWords, UInt(BytesOfWord.W)))
   InfTab.io.setEntry.valid := InfWriteSetValid
-  InfTab.io.remvEntry.valid := InfWriteRmvValid
-  InfTab.io.remvEntry.bits := io.L22ATUmemRsp.bits.source(params_in.source_bits_custom - 3, params_in.source_bits_custom - 2 - InfWriteEntryBits)
+  InfTab.io.setSource := io.L12ATUmemReq.bits.source
+  InfTab.io.remvSource.valid := InfWriteRmvValid
+  InfTab.io.remvSource.bits := io.L22ATUmemRsp.bits.source(params_in.source_bits - 1, 0)
   InfTab.io.setEntryisSC := io.L12ATUmemReq.bits.param === 1.U
   // ----- ResTab connection -----
   ResTab.io.checkAddr.bits.a_mask := resTabMask
@@ -303,13 +325,13 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
       atomicReq.a_data    := atomicDataInMask.io.dout
       atomicReq.a_opcode  := io.L12ATUmemReq.bits.opcode
       atomicReq.a_param   := io.L12ATUmemReq.bits.param
+      atomicReq.a_source  := io.L12ATUmemReq.bits.source
       atomicL2Req.opcode  := TLAOp_Get
       atomicL2Req.address := io.L12ATUmemReq.bits.address
       atomicL2Req.mask    := io.L12ATUmemReq.bits.mask
       atomicL2Req.param   := 0.U
       atomicL2Req.data    := DontCare
-      atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)
-      atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)   
+      atomicL2Req.source  := io.L12ATUmemReq.bits.source
       when(nextState === issueGet){ 
        memRspAtomicReady := true.B           
       }
@@ -325,7 +347,7 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
     atomicReqValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits))
     atomicL1Rsp.opcode  := 1.U
     atomicL1Rsp.data    := io.L22ATUmemRsp.bits.data
-    atomicL1Rsp.source  := io.L22ATUmemRsp.bits.source.tail(2+InfWriteEntryBits)
+    atomicL1Rsp.source  := atomicReq.a_source
     atomicL1Rsp.param   := 2.U //indicate atomic Rsp
 
     atomicL2Req.opcode  := TLAOp_PutPart
@@ -333,7 +355,7 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
     atomicL2Req.mask    := atomicReq.a_mask.asUInt
     atomicL2Req.param   := 0.U
     atomicL2Req.data    := atomicOpResultDataPut
-    atomicL2Req.source  := io.L22ATUmemRsp.bits.source
+    atomicL2Req.source  := atomicReq.a_source
     atomicRspValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits)) && io.ATU2L2memReq.ready
   //  when(nextState === issuePut){
   //    atomicRspValid := true.B
@@ -379,7 +401,20 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
   }.elsewhen(io.L12ATUmemReq.bits.opcode === TLAOp_PutPart || io.L12ATUmemReq.bits.opcode === TLAOp_PutFull){ //write and SC
     resTabAddr := io.L12ATUmemReq.bits.address
     resTabMask := io.L12ATUmemReq.bits.mask.asTypeOf(Vec(dcache_BlockWords, UInt(BytesOfWord.W)))
-    when(io.L12ATUmemReq.bits.param === 1.U){//SC
+    when(io.L12ATUmemReq.bits.param === TLAParam_InternalWriteback){
+      // A dirty-victim writeback is cache-internal and already tracked by the
+      // originating DCache WSHR.  Do not allocate the shared in-flight write
+      // table here: allowing two SMs' core writes to fill that table and then
+      // blocking the victim writeback closes a fill-D -> writeback-A deadlock.
+      // The marker is local to this boundary and must never reach L2.
+      memReq_s_ready := io.ATU2L2memReq.ready
+      memReq_m_valid := io.L12ATUmemReq.valid
+      memReq_m.param := 0.U
+      a_source_up := 0.U
+      InfWriteSetValid := false.B
+      resTabOpcode := 2.U
+      resTabValid := memReq_s_fire
+    }.elsewhen(io.L12ATUmemReq.bits.param === 1.U){//SC
       resTabOpcode := 1.U
       memReq_m.param := 0.U
       when(ResTab.io.SCSuccess){
@@ -403,6 +438,8 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
         SCFailRsp.opcode := 1.U
         InfWriteRmvValid := false.B
       }
+      resTabValid := memReq_s_fire
+      a_source_up := 0.U
      }.otherwise{//write
       resTabOpcode := 2.U
       when(InfTab.io.full || ReqhitAtomicReq){
@@ -413,9 +450,9 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
         memReq_m_valid := true.B
       }
       InfWriteSetValid := memReq_s_fire
+      resTabValid := memReq_s_fire
+      a_source_up := 0.U
      }
-     resTabValid := memReq_s_fire
-    a_source_up := Cat("b10".U,InfTab.io.SetIdx)
   }
   }.elsewhen(io.L12ATUmemReq.valid && atomicReqValid){
     memReq_s_ready := io.ATU2L2memReq.ready && (state === idle)
@@ -429,7 +466,12 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
     memRsp_s_ready := io.ATU2L1memRsp.ready && !atomicRspValid
     memRsp_m_valid := true.B
     when(io.L22ATUmemRsp.bits.opcode === 0.U){ //write
-      InfWriteRmvValid := memRsp_s_ready
+      // Scheduler's source port has the architectural source width, so the
+      // historical custom high-bit prefix is truncated at the real L2
+      // boundary.  Match the returned architectural source against the table
+      // instead.  Internal dirty writebacks have no table entry and therefore
+      // cannot free an unrelated core write.
+      InfWriteRmvValid := memRsp_s_ready && InfTab.io.remvSourceFound
       when(InfTab.io.remvEntryisSC){
         memRsp_m.data := 0.U
         memRsp_m.opcode := 1.U
@@ -485,12 +527,5 @@ class putdata (width : Int, length : Int, nByte:Int) extends Module{
     Mux(maskOrMerge(i), io.din, 0.U)
   }).asUInt
 }
-
-
-
-
-
-
-
 
 

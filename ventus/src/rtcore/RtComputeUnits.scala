@@ -5,40 +5,73 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Cat, Decoupled, Enum, Mux1H, MuxLookup, PopCount, log2Ceil}
-import fudian.{FADD, FMUL}
-import pipeline.FloatDivSqrt
+import chisel3.util.{Cat, Decoupled, Enum, Mux1H, MuxLookup, PopCount, ShiftRegister, log2Ceil}
 
-/** One shared add/multiply datapath.  Multi-cycle traversal units sequence this
-  * pair instead of elaborating a separate FPU for every expression. */
+/** Independently-routed FP32 add/subtract and multiply pair. */
+private class RtFp32Dual extends Module {
+  val io = IO(new Bundle {
+    val addA = Input(UInt(32.W))
+    val addB = Input(UInt(32.W))
+    val subtract = Input(Bool())
+    val mulA = Input(UInt(32.W))
+    val mulB = Input(UInt(32.W))
+    val addEnable, mulEnable = Input(Bool())
+    val addValid, mulValid = Output(Bool())
+    val addResult = Output(UInt(32.W))
+    val mulResult = Output(UInt(32.W))
+  })
+  private val add = Module(new RtFp32AddPipeline)
+  private val mul = Module(new RtFp32MultiplyPipeline)
+  add.io.a := io.addA
+  add.io.b := io.addB
+  add.io.subtract := io.subtract
+  add.io.valid := io.addEnable
+  mul.io.a := io.mulA
+  mul.io.b := io.mulB
+  mul.io.valid := io.mulEnable
+  io.addValid := add.io.resultValid
+  io.mulValid := mul.io.resultValid
+  io.addResult := add.io.result
+  io.mulResult := mul.io.result
+}
+
+/** Compatibility wrapper for the still-serialized Instance datapath. */
 private class RtFp32AddMul extends Module {
   val io = IO(new Bundle {
     val a = Input(UInt(32.W))
     val b = Input(UInt(32.W))
     val subtract = Input(Bool())
     val multiply = Input(Bool())
+    val enable = Input(Bool())
+    val valid = Output(Bool())
     val result = Output(UInt(32.W))
   })
-  private val add = Module(new FADD(8, 24))
-  private val mul = Module(new FMUL(8, 24))
-  add.io.a := io.a
-  add.io.b := Mux(io.subtract, Cat(~io.b(31), io.b(30, 0)), io.b)
-  add.io.rm := 0.U
-  mul.io.a := io.a
-  mul.io.b := io.b
-  mul.io.rm := 0.U
-  io.result := Mux(io.multiply, mul.io.result, add.io.result)
+  private val dual = Module(new RtFp32Dual)
+  dual.io.addA := io.a
+  dual.io.addB := io.b
+  dual.io.subtract := io.subtract
+  dual.io.mulA := io.a
+  dual.io.mulB := io.b
+  dual.io.addEnable := io.enable && !io.multiply
+  dual.io.mulEnable := io.enable && io.multiply
+  io.valid := dual.io.addValid || dual.io.mulValid
+  io.result := Mux(dual.io.mulValid, dual.io.mulResult, dual.io.addResult)
 }
 
 abstract class RtComputeUnitBase extends Module {
   protected def fpNaN(a: UInt): Bool = a(30, 23) === "hff".U && a(22, 0).orR
   protected def fpFinite(a: UInt): Bool = a(30, 23) =/= "hff".U
   private def fpZero(a: UInt): Bool = a(30, 0) === 0.U
-  private def fpKey(a: UInt): UInt = Mux(a(31), ~a, a ^ "h80000000".U)
   protected def fpEq(a: UInt, b: UInt): Bool =
     !fpNaN(a) && !fpNaN(b) && (a === b || (fpZero(a) && fpZero(b)))
-  protected def fpLt(a: UInt, b: UInt): Bool =
-    !fpNaN(a) && !fpNaN(b) && !(fpZero(a) && fpZero(b)) && fpKey(a) < fpKey(b)
+  protected def fpLt(a: UInt, b: UInt): Bool = {
+    // Compare magnitudes in parallel with sign decoding. Do not put a
+    // sign-controlled inversion/mux in front of the full-width comparator.
+    val less = a(30, 0) < b(30, 0)
+    val greater = a(30, 0) > b(30, 0)
+    val orderedLess = Mux(a(31) =/= b(31), a(31), Mux(a(31), greater, less))
+    !fpNaN(a) && !fpNaN(b) && !(fpZero(a) && fpZero(b)) && orderedLess
+  }
   protected def fpLe(a: UInt, b: UInt): Bool = fpLt(a, b) || fpEq(a, b)
   protected def fpMin(a: UInt, b: UInt): UInt = Mux(fpLt(a, b), a, b)
   protected def fpMax(a: UInt, b: UInt): UInt = Mux(fpLt(a, b), b, a)
@@ -49,23 +82,25 @@ abstract class RtComputeUnitBase extends Module {
 class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
   extends RtComputeUnitBase {
   val io = IO(new Bundle {
-    val in = Flipped(Decoupled(new RtComputeOperand(params)))
+    val in = Flipped(Decoupled(new RtNodeOperand(params)))
     val out = Decoupled(new RtNodeUnitResult(params))
   })
   require(latency > 0)
-  private val Seq(idle, diagnosticDelay, slab, finish, output) = Enum(5)
+  private val Seq(idle, diagnosticDelay, slab, rankChildren, finish, output) = Enum(6)
   private val state = RegInit(idle)
   private val delay = RegInit(0.U(math.max(1, log2Ceil(latency + 1)).W))
-  private val heldOperand = Reg(new RtComputeOperand(params))
+  private val heldOperand = Reg(new RtNodeOperand(params))
   private val heldResult = Reg(new RtNodeUnitResult(params))
-  private val childIndex = RegInit(0.U(2.W))
-  private val axisIndex = RegInit(0.U(2.W))
-  private val phase = RegInit(0.U(2.W))
-  private val difference = Reg(UInt(32.W))
-  private val t0 = Reg(UInt(32.W))
-  private val runningNear = Reg(UInt(32.W))
-  private val runningFar = Reg(UInt(32.W))
-  private val runningInside = RegInit(true.B)
+  private val activeChildren = Reg(Vec(4, UInt(2.W)))
+  private val activeCount = RegInit(0.U(3.W))
+  private val taskIndex = RegInit(0.U(4.W))
+  private val pipeValid = Wire(Bool())
+  private val pipeLast = Wire(Bool())
+  private val pipeChild = Wire(UInt(2.W))
+  private val pipeAxis = Wire(UInt(2.W))
+  private val runningNear = Reg(Vec(4, UInt(32.W)))
+  private val runningFar = Reg(Vec(4, UInt(32.W)))
+  private val runningInside = Reg(Vec(4, Bool()))
   private val childNear = Reg(Vec(4, UInt(32.W)))
   private val childHit = RegInit(VecInit(Seq.fill(4)(false.B)))
   private val malformedRef = RegInit(false.B)
@@ -95,26 +130,71 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
   private val childRef = VecInit((0 until 4).map(child =>
     word(heldOperand.globalData, child * 4)))
 
-  private val alu = Module(new RtFp32AddMul)
-  alu.io.a := Mux(phase === 0.U || phase === 2.U,
-    Mux(phase === 0.U, minWords(axisIndex)(childIndex), maxWords(axisIndex)(childIndex)),
-    difference)
-  alu.io.b := Mux(phase === 0.U || phase === 2.U,
-    origin(axisIndex), inverse(axisIndex))
-  alu.io.subtract := phase === 0.U || phase === 2.U
-  alu.io.multiply := phase === 1.U || phase === 3.U
+  private val totalTasks = activeCount * 3.U
+  private val issueValid = taskIndex < totalTasks
+  private val taskRank = VecInit((0 until 16).map(index =>
+    math.min(index / 3, 3).U(2.W)))(taskIndex)
+  private val taskAxis = VecInit((0 until 16).map(index =>
+    (index % 3).U(2.W)))(taskIndex)
+  private val taskChild = activeChildren(taskRank)
+  private def axisValue(values: Vec[UInt], axis: UInt): UInt =
+    MuxLookup(axis, 0.U)(Seq(0.U -> values(0), 1.U -> values(1), 2.U -> values(2)))
+  private def boundValue(values: Vec[Vec[UInt]], axis: UInt, child: UInt): UInt =
+    MuxLookup(Cat(axis, child), 0.U)((for {
+      axisIndex <- 0 until 3
+      childIndex <- 0 until 4
+    } yield Cat(axisIndex.U(2.W), childIndex.U(2.W)) ->
+      values(axisIndex)(childIndex)))
+  private val taskMin = boundValue(minWords, taskAxis, taskChild)
+  private val taskMax = boundValue(maxWords, taskAxis, taskChild)
+  private val taskOrigin = axisValue(origin, taskAxis)
+  private val pipeMin = boundValue(minWords, pipeAxis, pipeChild)
+  private val pipeMax = boundValue(maxWords, pipeAxis, pipeChild)
+  private val pipeOrigin = axisValue(origin, pipeAxis)
+  private val addAxis = ShiftRegister(taskAxis, RtFp32Pipeline.addLatency)
+  private val pipeInverse = axisValue(inverse, addAxis)
+  // The two endpoint lanes process low/high for one (child, axis) pair.  Their
+  // add and multiply halves are independently routed, so the next pair's
+  // subtracts overlap the previous pair's products.
+  private val lowLane = Module(new RtFp32Dual)
+  private val highLane = Module(new RtFp32Dual)
+  lowLane.io.addA := taskMin
+  lowLane.io.addB := taskOrigin
+  lowLane.io.subtract := true.B
+  lowLane.io.addEnable := state === slab && issueValid
+  lowLane.io.mulEnable := lowLane.io.addValid
+  lowLane.io.mulA := lowLane.io.addResult
+  lowLane.io.mulB := pipeInverse
+  highLane.io.addA := taskMax
+  highLane.io.addB := taskOrigin
+  highLane.io.subtract := true.B
+  highLane.io.addEnable := lowLane.io.addEnable
+  highLane.io.mulEnable := highLane.io.addValid
+  highLane.io.mulA := highLane.io.addResult
+  highLane.io.mulB := pipeInverse
+  private val endpointLatency = RtFp32Pipeline.addLatency + RtFp32Pipeline.multiplyLatency
+  private val productAxis = ShiftRegister(taskAxis, endpointLatency)
+  private val productParallel = parallel(productAxis)
+  private val endpointNear = RegNext(Mux(productParallel, tMin,
+    fpMin(lowLane.io.mulResult, highLane.io.mulResult)))
+  private val endpointFar = RegNext(Mux(productParallel, tMax,
+    fpMax(lowLane.io.mulResult, highLane.io.mulResult)))
+  private val productLow = RegNext(lowLane.io.mulResult)
+  private val productHigh = RegNext(highLane.io.mulResult)
+  pipeChild := ShiftRegister(taskChild, endpointLatency + 1)
+  pipeAxis := ShiftRegister(taskAxis, endpointLatency + 1)
+  pipeLast := ShiftRegister(taskIndex === totalTasks - 1.U, endpointLatency + 1)
+  pipeValid := RegNext(lowLane.io.mulValid, false.B)
 
   when(io.in.fire) {
     heldOperand := io.in.bits
     heldResult := 0.U.asTypeOf(heldResult)
     heldResult.header.requestControlIndex := io.in.bits.requestControlIndex
     heldResult.header.producerKind := RtProducerKind.Node
-    heldResult.context.hardwareWarpId := io.in.bits.control.hardwareWarpId
-    heldResult.context.laneId := io.in.bits.control.laneId(params.laneIndexBits - 1, 0)
-    heldResult.context.postPopStackControl := io.in.bits.control.stackControl
-    heldResult.context.frontierSlotClass := io.in.bits.control.frontierSlotClass
+    heldResult.context.postPopStackControl := io.in.bits.stackControl
+    heldResult.context.frontierSlotClass := io.in.bits.frontierSlotClass
     heldResult.context.selectedFrontierEntry := io.in.bits.selectedFrontierEntry
-    heldResult.context.hotControlSnapshot := word(io.in.bits.privateData, 0x3c)
+    heldResult.context.committedHit := word(io.in.bits.privateData, 0x3c)(8)
     heldResult.frontierSnapshot := io.in.bits.privateData(383, 0)
     when(io.in.bits.diagnosticOverride) {
       val legal = RtResultKind.isLegal(RtProducerKind.Node,
@@ -132,16 +212,30 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
       heldResult.faultFacts := faultFacts(true.B, io.in.bits.faultClass)
       state := output
     }.otherwise {
-      childIndex := 0.U
-      axisIndex := 0.U
-      phase := 0.U
-      runningNear := word(io.in.bits.privateData, 0x30)
-      runningFar := word(io.in.bits.privateData, 0x34)
-      runningInside := true.B
-      childHit.foreach(_ := false.B)
+      val inputRefs = VecInit((0 until 4).map(child =>
+        word(io.in.bits.globalData, child * 4)))
+      val inputActive = VecInit(inputRefs.map(ref =>
+        ref =/= "hffffffff".U && ref(2, 0) =/= 0.U))
+      val inputRanks = VecInit((0 until 4).map(child =>
+        PopCount(VecInit((0 until 4).map(other =>
+          inputActive(other) && other.U < child.U)))))
+      for (rank <- 0 until 4) {
+        activeChildren(rank) := Mux1H((0 until 4).map(child =>
+          inputActive(child) && inputRanks(child) === rank.U),
+          (0 until 4).map(_.U(2.W)))
+      }
+      activeCount := PopCount(inputActive)
+      taskIndex := 0.U
+      for (child <- 0 until 4) {
+        runningNear(child) := word(io.in.bits.privateData, 0x30)
+        runningFar(child) := word(io.in.bits.privateData, 0x34)
+        runningInside(child) := true.B
+        childNear(child) := 0.U
+        childHit(child) := false.B
+      }
       malformedRef := false.B
       numericMalformed := false.B
-      state := slab
+      state := Mux(PopCount(inputActive) === 0.U, rankChildren, slab)
     }
   }
 
@@ -151,75 +245,61 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
   }
 
   when(state === slab) {
-    when(phase === 0.U) {
-      difference := alu.io.result
-      phase := 1.U
-    }.elsewhen(phase === 1.U) {
-      t0 := alu.io.result
-      phase := 2.U
-    }.elsewhen(phase === 2.U) {
-      difference := alu.io.result
-      phase := 3.U
-    }.otherwise {
-      val t1 = alu.io.result
-      val axisParallel = parallel(axisIndex)
-      val axisNear = Mux(axisParallel, tMin, fpMin(t0, t1))
-      val axisFar = Mux(axisParallel, tMax, fpMax(t0, t1))
-      val nextNear = fpMax(runningNear, axisNear)
-      val nextFar = fpMin(runningFar, axisFar)
+    when(issueValid) {
+      taskIndex := taskIndex + 1.U
+    }
+
+    when(pipeValid) {
+      val t0 = productLow
+      val t1 = productHigh
+      val axisParallel = parallel(pipeAxis)
+      val axisNear = endpointNear
+      val axisFar = endpointFar
+      val nextNear = fpMax(runningNear(pipeChild), axisNear)
+      val nextFar = fpMin(runningFar(pipeChild), axisFar)
       val inside = !axisParallel ||
-        (fpLe(minWords(axisIndex)(childIndex), origin(axisIndex)) &&
-          fpLe(origin(axisIndex), maxWords(axisIndex)(childIndex)))
-      val nextInside = runningInside && inside
-      when(axisIndex === 2.U) {
-        val refType = childRef(childIndex)(2, 0)
-        val active = !fpNaN(minWords(0)(childIndex)) &&
-          childRef(childIndex) =/= "hffffffff".U && refType =/= 0.U
-        val badAlignment = Mux(refType === 1.U || refType === 3.U,
-          childRef(childIndex)(6, 3).orR,
-          Mux(refType === 2.U || refType === 4.U,
-            childRef(childIndex)(5, 3).orR, false.B))
+        (fpLe(pipeMin, pipeOrigin) && fpLe(pipeOrigin, pipeMax))
+      val nextInside = runningInside(pipeChild) && inside
+      when(pipeAxis === 2.U) {
+        val refType = childRef(pipeChild)(2, 0)
+        val active = !fpNaN(minWords(0)(pipeChild)) &&
+          childRef(pipeChild) =/= "hffffffff".U && refType =/= 0.U
+        // VTAS V2 packs triangle, instance and AABB records at eight-byte
+        // granularity.  Only a Box4 carries the stronger 128-byte alignment
+        // requirement.
+        val badAlignment = refType === 1.U &&
+          childRef(pipeChild)(6, 3).orR
         val badRef = active && (refType > 4.U || badAlignment)
-        childNear(childIndex) := nextNear
-        childHit(childIndex) := active && !badRef && nextInside &&
-          fpLe(nextNear, nextFar) && fpLt(nextNear, tMax)
+        childNear(pipeChild) := nextNear
+        childHit(pipeChild) := active && !badRef && nextInside &&
+          fpLe(nextNear, nextFar) && fpLe(nextNear, tMax)
         malformedRef := malformedRef || badRef
-        when(childIndex === 3.U) {
-          state := finish
-        }.otherwise {
-          childIndex := childIndex + 1.U
-          axisIndex := 0.U
-          runningNear := tMin
-          runningFar := tMax
-          runningInside := true.B
-          phase := 0.U
-        }
       }.otherwise {
-        axisIndex := axisIndex + 1.U
-        runningNear := nextNear
-        runningFar := nextFar
-        runningInside := nextInside
-        phase := 0.U
+        runningNear(pipeChild) := nextNear
+        runningFar(pipeChild) := nextFar
+        runningInside(pipeChild) := nextInside
       }
-      val activeRef = childRef(childIndex) =/= "hffffffff".U &&
-        childRef(childIndex)(2, 0) =/= 0.U
+      val activeRef = childRef(pipeChild) =/= "hffffffff".U &&
+        childRef(pipeChild)(2, 0) =/= 0.U
       val malformedBounds = activeRef &&
-        (!fpFinite(minWords(axisIndex)(childIndex)) ||
-          !fpFinite(maxWords(axisIndex)(childIndex)) ||
-          !fpLe(minWords(axisIndex)(childIndex), maxWords(axisIndex)(childIndex)))
+        (!fpFinite(pipeMin) || !fpFinite(pipeMax) || !fpLe(pipeMin, pipeMax))
       val malformedProduct = activeRef && !axisParallel &&
         (!fpFinite(t0) || !fpFinite(t1))
       numericMalformed := numericMalformed || malformedBounds || malformedProduct
+      when(pipeLast) { state := rankChildren }
     }
   }
 
-  private val rawRanks = Wire(Vec(4, UInt(3.W)))
+  private val rawRanks = Reg(Vec(4, UInt(3.W)))
   for (child <- 0 until 4) {
-    rawRanks(child) := PopCount(VecInit((0 until 4).map { other =>
-      childHit(other) && (fpLt(childNear(other), childNear(child)) ||
-        (fpEq(childNear(other), childNear(child)) && other.U < child.U))
-    }))
+    when(state === rankChildren) {
+      rawRanks(child) := PopCount(VecInit((0 until 4).map { other =>
+        childHit(other) && (fpLt(childNear(other), childNear(child)) ||
+          (fpEq(childNear(other), childNear(child)) && other.U < child.U))
+      }))
+    }
   }
+  when(state === rankChildren) { state := finish }
   private val entryKind = RtFrontierEntry.kind(heldOperand.selectedFrontierEntry)
   private val anchor = RtFrontierEntry.childAnchor(heldOperand.selectedFrontierEntry)
   private val anchorPresent = childHit(anchor)
@@ -239,8 +319,7 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
   private val ranks = Wire(Vec(4, UInt(3.W)))
   for (child <- 0 until 4) {
     ranks(child) := PopCount(VecInit((0 until 4).map { other =>
-      filteredHit(other) && (fpLt(childNear(other), childNear(child)) ||
-        (fpEq(childNear(other), childNear(child)) && other.U < child.U))
+      filteredHit(other) && rawRanks(other) < rawRanks(child)
     }))
   }
   private val nodePayload = Wire(new RtNodeResultPayload)
@@ -277,7 +356,7 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
       parentChildIndex(7, 2).orR)
   private val currentNodeRef = heldOperand.selectedFrontierEntry(31, 0)
   private val currentEntryDomain = RtFrontierEntry.domain(heldOperand.selectedFrontierEntry)
-  private val currentStack = RtStackControl.unpack(heldOperand.control.stackControl)
+  private val currentStack = RtStackControl.unpack(heldOperand.stackControl)
   private val directEntryMalformed = entryKind === RtFrontierEntryKind.Direct &&
     (RtFrontierEntry.anchorValid(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.inclusive(heldOperand.selectedFrontierEntry))
@@ -313,68 +392,107 @@ class RtNodeUnit(params: RtCoreParams, latency: Int = 2)
 }
 
 private object RtPrimitiveMicrocode {
-  val Add = 0
-  val Sub = 1
-  val Mul = 2
-  case class Op(kind: Int, destination: Int, a: Int, b: Int)
+  case class AddOp(valid: Boolean, subtract: Boolean, destination: Int,
+                   a: Int, b: Int)
+  case class MulOp(valid: Boolean, destination: Int, a: Int, b: Int)
+  case class Cycle(add: AddOp, mul: MulOp, issueReciprocal: Boolean = false)
 
-  val program: Seq[Op] = {
-    val ops = collection.mutable.ArrayBuffer[Op]()
-    for (axis <- 0 until 3) {
-      ops += Op(Sub, 15 + axis, 3 + axis, axis)
-      ops += Op(Sub, 18 + axis, 6 + axis, axis)
-    }
-    // p = cross(direction, e2)
-    ops ++= Seq(
-      Op(Mul, 34, 13, 20), Op(Mul, 35, 14, 19), Op(Sub, 21, 34, 35),
-      Op(Mul, 34, 14, 18), Op(Mul, 35, 12, 20), Op(Sub, 22, 34, 35),
-      Op(Mul, 34, 12, 19), Op(Mul, 35, 13, 18), Op(Sub, 23, 34, 35))
-    def dot(destination: Int, a: Int, b: Int): Unit = {
-      ops += Op(Mul, 34, a, b)
-      ops += Op(Mul, 35, a + 1, b + 1)
-      ops += Op(Mul, 36, a + 2, b + 2)
-      ops += Op(Add, 37, 34, 35)
-      ops += Op(Add, destination, 37, 36)
-    }
-    dot(24, 15, 21)
-    for (axis <- 0 until 3) ops += Op(Sub, 25 + axis, 9 + axis, axis)
-    dot(28, 25, 21)
-    // q = cross(tvec, e1)
-    ops ++= Seq(
-      Op(Mul, 34, 26, 17), Op(Mul, 35, 27, 16), Op(Sub, 29, 34, 35),
-      Op(Mul, 34, 27, 15), Op(Mul, 35, 25, 17), Op(Sub, 30, 34, 35),
-      Op(Mul, 34, 25, 16), Op(Mul, 35, 26, 15), Op(Sub, 31, 34, 35))
-    dot(32, 12, 29)
-    dot(33, 18, 29)
-    ops.toSeq
-  }
+  val E10 = 15; val E11 = 16; val E12 = 17
+  val E20 = 18; val E21 = 19; val E22 = 20
+  val P0 = 21; val P1 = 22; val P2 = 23; val Det = 24
+  val Tv0 = 25; val Tv1 = 26; val Tv2 = 27; val Un = 28
+  val Q0 = 29; val Q1 = 30; val Q2 = 31; val Vn = 32; val Tn = 33
+  val P0a = 34; val P0b = 35; val P1a = 36; val P1b = 37
+  val P2a = 38; val P2b = 39
+  val DetM0 = 40; val DetM1 = 41; val DetM2 = 42; val DetSum = 43
+  val Q0a = 44; val Q0b = 45; val Q1a = 46; val Q1b = 47
+  val Q2a = 48; val Q2b = 49
+  val UnM0 = 50; val UnM1 = 51; val UnM2 = 52; val UnSum = 53
+  val VnM0 = 54; val VnM1 = 55; val VnM2 = 56; val VnSum = 57
+  val TnM0 = 58; val TnM1 = 59; val TnM2 = 60; val TnSum = 61
+  val UScaled = 62; val VScaled = 63; val TScaled = 64
+  val InvDet = 65
+  val ValueCount = 66
+
+  private val noAdd = AddOp(false, false, 0, 0, 0)
+  private val noMul = MulOp(false, 0, 0, 0)
+  private def add(destination: Int, a: Int, b: Int): AddOp =
+    AddOp(true, false, destination, a, b)
+  private def sub(destination: Int, a: Int, b: Int): AddOp =
+    AddOp(true, true, destination, a, b)
+  private def mul(destination: Int, a: Int, b: Int): MulOp =
+    MulOp(true, destination, a, b)
+  private def cycle(addOp: AddOp = noAdd, mulOp: MulOp = noMul,
+                    issueReciprocal: Boolean = false): Cycle =
+    Cycle(addOp, mulOp, issueReciprocal)
+
+  /** Resource-constrained static schedule for one FADD and one FMUL.  The
+    * arithmetic association is identical to the former 47-op serial program;
+    * only independent operations overlap.  Determinant reciprocal starts as
+    * soon as Det is available and drains underneath numerator computation. */
+  val program: Seq[Cycle] = Seq(
+    cycle(sub(E20, 6, 0)),
+    cycle(sub(E22, 8, 2), mul(P2b, 13, E20)),
+    cycle(sub(Tv0, 9, 0), mul(P1b, 12, E22)),
+    cycle(sub(E11, 4, 1), mul(P1a, 14, E20)),
+    cycle(sub(P1, P1a, P1b), mul(Q2a, Tv0, E11)),
+    cycle(sub(E12, 5, 2), mul(P0a, 13, E22)),
+    cycle(sub(E21, 7, 1), mul(DetM1, E11, P1)),
+    cycle(sub(Tv1, 10, 1), mul(P0b, 14, E21)),
+    cycle(sub(E10, 3, 0), mul(P2a, 12, E21)),
+    cycle(sub(P0, P0a, P0b), mul(Q2b, Tv1, E10)),
+    cycle(sub(P2, P2a, P2b), mul(Q0a, Tv1, E12)),
+    cycle(sub(Tv2, 11, 2), mul(DetM0, E10, P0)),
+    cycle(sub(Q2, Q2a, Q2b), mul(DetM2, E12, P2)),
+    cycle(add(DetSum, DetM0, DetM1), mul(Q1a, Tv2, E10)),
+    cycle(mulOp = mul(Q1b, Tv0, E12)),
+    cycle(add(Det, DetSum, DetM2), mul(Q0b, Tv2, E11)),
+    cycle(sub(Q0, Q0a, Q0b), mul(UnM0, Tv0, P0), issueReciprocal = true),
+    cycle(mulOp = mul(UnM1, Tv1, P1)),
+    cycle(mulOp = mul(TnM0, E20, Q0)),
+    cycle(sub(Q1, Q1a, Q1b), mul(VnM0, 12, Q0)),
+    cycle(mulOp = mul(TnM1, E21, Q1)),
+    cycle(add(TnSum, TnM0, TnM1), mul(VnM1, 13, Q1)),
+    cycle(add(VnSum, VnM0, VnM1), mul(UnM2, Tv2, P2)),
+    cycle(add(UnSum, UnM0, UnM1), mul(VnM2, 14, Q2)),
+    cycle(add(Un, UnSum, UnM2), mul(TnM2, E22, Q2)),
+    cycle(add(Tn, TnSum, TnM2), mul(UScaled, Un, InvDet)),
+    cycle(add(Vn, VnSum, VnM2), mul(TScaled, Tn, InvDet)),
+    cycle(mulOp = mul(VScaled, Vn, InvDet))
+  )
+  require(program.length == 28)
 }
 
 class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
   extends RtComputeUnitBase {
   val io = IO(new Bundle {
-    val in = Flipped(Decoupled(new RtComputeOperand(params)))
+    val in = Flipped(Decoupled(new RtPrimitiveOperand(params)))
     val out = Decoupled(new RtPrimitiveUnitResult(params))
   })
   require(latency > 0)
   import RtPrimitiveMicrocode._
-  private val Seq(idle, diagnosticDelay, execute, divideInvDet, captureInvDet,
-    scaleU, scaleV, scaleT, proceduralSlab, evaluate, output) = Enum(11)
+  private val Seq(idle, diagnosticDelay, execute, drain, sumUV, proceduralSlab,
+    proceduralFinish, evaluate, output) = Enum(9)
   private val state = RegInit(idle)
   private val delay = RegInit(0.U(math.max(1, log2Ceil(latency + 1)).W))
-  private val heldOperand = Reg(new RtComputeOperand(params))
+  private val heldOperand = Reg(new RtPrimitiveOperand(params))
   private val heldResult = Reg(new RtPrimitiveUnitResult(params))
-  private val values = Reg(Vec(38, UInt(32.W)))
+  private val values = Reg(Vec(ValueCount, UInt(32.W)))
+  private val valueReady = RegInit(VecInit(Seq.fill(ValueCount)(false.B)))
+  private val addSent = RegInit(false.B)
+  private val mulSent = RegInit(false.B)
+  private val rcpSent = RegInit(false.B)
+  private val scalarWaiting = RegInit(false.B)
   private val pc = RegInit(0.U(math.max(1, log2Ceil(program.length)).W))
   private val baryU = Reg(UInt(32.W))
   private val baryV = Reg(UInt(32.W))
   private val hitT = Reg(UInt(32.W))
-  private val invDet = Reg(UInt(32.W))
-  private val dividerIssued = RegInit(false.B)
+  private val barySum = Reg(UInt(32.W))
+  private val reciprocalComplete = RegInit(false.B)
   private val proceduralAxis = RegInit(0.U(2.W))
-  private val proceduralPhase = RegInit(0.U(2.W))
-  private val proceduralDifference = Reg(UInt(32.W))
+  private val proceduralTask = RegInit(0.U(3.W))
   private val proceduralT0 = Reg(UInt(32.W))
+  private val proceduralT1 = Reg(UInt(32.W))
   private val proceduralNear = Reg(UInt(32.W))
   private val proceduralFar = Reg(UInt(32.W))
   private val proceduralInside = RegInit(true.B)
@@ -389,15 +507,43 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
   private def dword(data: UInt, byteOffset: Int): UInt =
     data(byteOffset * 8 + 63, byteOffset * 8)
 
-  private val operation = VecInit(program.map(_.kind.U(2.W)))(pc)
-  private val destination = VecInit(program.map(_.destination.U(6.W)))(pc)
-  private val sourceA = VecInit(program.map(_.a.U(6.W)))(pc)
-  private val sourceB = VecInit(program.map(_.b.U(6.W)))(pc)
-  private val alu = Module(new RtFp32AddMul)
-  alu.io.a := values(sourceA)
-  alu.io.b := values(sourceB)
-  alu.io.subtract := operation === Sub.U
-  alu.io.multiply := operation === Mul.U
+  private val addValid = VecInit(program.map(_.add.valid.B))(pc)
+  private val addSubtract = VecInit(program.map(_.add.subtract.B))(pc)
+  private val addDestination = VecInit(program.map(_.add.destination.U(7.W)))(pc)
+  private val addSourceA = VecInit(program.map(_.add.a.U(7.W)))(pc)
+  private val addSourceB = VecInit(program.map(_.add.b.U(7.W)))(pc)
+  private val mulValid = VecInit(program.map(_.mul.valid.B))(pc)
+  private val mulDestination = VecInit(program.map(_.mul.destination.U(7.W)))(pc)
+  private val mulSourceA = VecInit(program.map(_.mul.a.U(7.W)))(pc)
+  private val mulSourceB = VecInit(program.map(_.mul.b.U(7.W)))(pc)
+  private val issueReciprocal = VecInit(program.map(_.issueReciprocal.B))(pc)
+  private val alu = Module(new RtFp32Dual)
+  alu.io.addA := values(addSourceA)
+  alu.io.addB := values(addSourceB)
+  alu.io.subtract := addSubtract
+  alu.io.mulA := values(mulSourceA)
+  alu.io.mulB := values(mulSourceB)
+  private val triangleAdd = state === execute && addValid && !addSent &&
+    valueReady(addSourceA) && valueReady(addSourceB)
+  private val triangleMul = state === execute && mulValid && !mulSent &&
+    valueReady(mulSourceA) && valueReady(mulSourceB)
+  alu.io.addEnable := triangleAdd
+  alu.io.mulEnable := triangleMul
+  private val addReturned = ShiftRegister(triangleAdd, RtFp32Pipeline.addLatency, false.B, true.B)
+  private val mulReturned = ShiftRegister(triangleMul, RtFp32Pipeline.multiplyLatency, false.B, true.B)
+  private val addReturnDestination = ShiftRegister(addDestination, RtFp32Pipeline.addLatency)
+  private val mulReturnDestination = ShiftRegister(mulDestination, RtFp32Pipeline.multiplyLatency)
+  when(addReturned) {
+    values(addReturnDestination) := alu.io.addResult
+    valueReady(addReturnDestination) := true.B
+  }
+  when(mulReturned) {
+    values(mulReturnDestination) := alu.io.mulResult
+    valueReady(mulReturnDestination) := true.B
+    when(mulReturnDestination === UScaled.U) { baryU := alu.io.mulResult }
+    when(mulReturnDestination === VScaled.U) { baryV := alu.io.mulResult }
+    when(mulReturnDestination === TScaled.U) { hitT := alu.io.mulResult }
+  }
   private val proceduralMin = VecInit((0 until 3).map(axis =>
     word(heldOperand.globalData, axis * 4)))
   private val proceduralMax = VecInit((0 until 3).map(axis =>
@@ -407,35 +553,46 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
   private val proceduralInverse = VecInit((0 until 3).map(axis =>
     word(heldOperand.privateData, 0x4c + axis * 4)))
   private val proceduralParallel = word(heldOperand.privateData, 0x3c)(16, 14)
+  private val proceduralAddAxis = ShiftRegister(proceduralTask(2, 1), RtFp32Pipeline.addLatency)
+  private val proceduralReturnTask = ShiftRegister(proceduralTask,
+    RtFp32Pipeline.addLatency + RtFp32Pipeline.multiplyLatency)
+  private val proceduralHighReturned = state === proceduralSlab && alu.io.mulValid &&
+    proceduralReturnTask(0)
+  private val proceduralCompareValid = RegNext(proceduralHighReturned, false.B)
+  private val proceduralIntervalValid = RegNext(
+    state === proceduralSlab && proceduralCompareValid, false.B)
+  private val proceduralAxisNear = Reg(UInt(32.W))
+  private val proceduralAxisFar = Reg(UInt(32.W))
+  private val proceduralAxisInside = Reg(Bool())
+  private val proceduralAxisLast = Reg(Bool())
 
   when(state === proceduralSlab) {
-    alu.io.a := Mux(proceduralPhase === 0.U || proceduralPhase === 2.U,
-      Mux(proceduralPhase === 0.U, proceduralMin(proceduralAxis),
-        proceduralMax(proceduralAxis)), proceduralDifference)
-    alu.io.b := Mux(proceduralPhase === 0.U || proceduralPhase === 2.U,
-      proceduralOrigin(proceduralAxis), proceduralInverse(proceduralAxis))
-    alu.io.subtract := proceduralPhase === 0.U || proceduralPhase === 2.U
-    alu.io.multiply := proceduralPhase === 1.U || proceduralPhase === 3.U
+    val axis = proceduralTask(2, 1)
+    alu.io.addA := Mux(proceduralTask(0), proceduralMax(axis), proceduralMin(axis))
+    alu.io.addB := proceduralOrigin(axis)
+    alu.io.subtract := true.B
+    alu.io.mulA := alu.io.addResult
+    alu.io.mulB := proceduralInverse(proceduralAddAxis)
+    alu.io.addEnable := proceduralTask < 6.U
+    alu.io.mulEnable := alu.io.addValid
+    when(alu.io.addEnable) { proceduralTask := proceduralTask + 1.U }
+    when(alu.io.mulValid) {
+      when(proceduralReturnTask(0)) {
+        proceduralT1 := alu.io.mulResult
+        proceduralAxis := proceduralReturnTask(2, 1)
+      }.otherwise { proceduralT0 := alu.io.mulResult }
+    }
   }
 
-  // Reuse the divider already exercised by Ventus' scalar/vector SFU path.
-  private val divider = Module(new FloatDivSqrt)
-  // The three ray-dependent numerators share one determinant reciprocal.
-  // This keeps the unit at one FDIV invocation per triangle instead of three.
-  divider.io.in.bits.a := "h3f800000".U
-  divider.io.in.bits.b := values(24)
-  divider.io.in.bits.c := 0.U
-  divider.io.in.bits.rm := 0.U
-  divider.io.in.bits.op := 0.U
-  divider.io.in.valid := state === divideInvDet && !dividerIssued
-  divider.io.out.ready := true.B
-  when(divider.io.in.fire) {
-    dividerIssued := true.B
-  }
-  when(divider.io.out.fire) {
-    dividerIssued := false.B
-    invDet := divider.io.out.bits.result
-    state := scaleU
+  // One determinant reciprocal is retained and reused by u, v and t.
+  private val reciprocalUnit = Module(new RtFp32Reciprocal)
+  reciprocalUnit.io.in.bits := values(Det)
+  reciprocalUnit.io.in.valid := state === execute && issueReciprocal && !rcpSent && valueReady(Det)
+  reciprocalUnit.io.out.ready := true.B
+  when(reciprocalUnit.io.out.fire) {
+    values(InvDet) := reciprocalUnit.io.out.bits
+    valueReady(InvDet) := true.B
+    reciprocalComplete := true.B
   }
 
   when(io.in.fire) {
@@ -443,11 +600,8 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
     heldResult := 0.U.asTypeOf(heldResult)
     heldResult.header.requestControlIndex := io.in.bits.requestControlIndex
     heldResult.header.producerKind := RtProducerKind.Primitive
-    heldResult.context.hardwareWarpId := io.in.bits.control.hardwareWarpId
-    heldResult.context.laneId := io.in.bits.control.laneId(params.laneIndexBits - 1, 0)
-    heldResult.context.postPopStackControl := io.in.bits.control.stackControl
-    heldResult.context.frontierSlotClass := io.in.bits.control.frontierSlotClass
-    heldResult.context.selectedFrontierEntry := io.in.bits.selectedFrontierEntry
+    heldResult.context.postPopStackControl := io.in.bits.stackControl
+    heldResult.context.frontierSlotClass := io.in.bits.frontierSlotClass
     heldResult.context.hotControlSnapshot := word(io.in.bits.privateData, 0x3c)
     when(io.in.bits.diagnosticOverride) {
       val legal = RtResultKind.isLegal(RtProducerKind.Primitive,
@@ -468,6 +622,12 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
       baryU := 0.U
       baryV := 0.U
       hitT := 0.U
+      reciprocalComplete := false.B
+      for (i <- 0 until ValueCount) { valueReady(i) := (i < 15).B }
+      addSent := false.B
+      mulSent := false.B
+      rcpSent := false.B
+      scalarWaiting := false.B
       proceduralHit := false.B
       proceduralNumericFault := false.B
       for (axis <- 0 until 3) {
@@ -480,7 +640,7 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
       pc := 0.U
       when(io.in.bits.selectedFrontierEntry(2, 0) === 4.U) {
         proceduralAxis := 0.U
-        proceduralPhase := 0.U
+        proceduralTask := 0.U
         proceduralNear := word(io.in.bits.privateData, 0x30)
         proceduralFar := word(io.in.bits.privateData, 0x34)
         proceduralInside := true.B
@@ -495,69 +655,69 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
       .otherwise { delay := delay - 1.U }
   }
   when(state === execute) {
-    values(destination) := alu.io.result
-    when(pc === (program.length - 1).U) {
-      dividerIssued := false.B
-      state := divideInvDet
-    }.otherwise { pc := pc + 1.U }
+    when(triangleAdd) { addSent := true.B }
+    when(triangleMul) { mulSent := true.B }
+    when(reciprocalUnit.io.in.fire) { rcpSent := true.B }
+    val canAdvance = (!addValid || addSent || triangleAdd) &&
+      (!mulValid || mulSent || triangleMul) &&
+      (!issueReciprocal || rcpSent || reciprocalUnit.io.in.fire)
+    when(canAdvance) {
+      addSent := false.B
+      mulSent := false.B
+      rcpSent := false.B
+      when(pc === (program.length - 1).U) {
+        state := drain
+      }.otherwise { pc := pc + 1.U }
+    }
   }
-
-  when(state === scaleU || state === scaleV || state === scaleT) {
-    alu.io.a := Mux(state === scaleU, values(28),
-      Mux(state === scaleV, values(32), values(33)))
-    alu.io.b := invDet
+  when(state === drain && valueReady(UScaled) && valueReady(VScaled) && valueReady(TScaled)) {
+    assert(reciprocalComplete)
+    state := sumUV
+  }
+  when(state === sumUV) {
+    alu.io.addA := baryU
+    alu.io.addB := baryV
     alu.io.subtract := false.B
-    alu.io.multiply := true.B
-    when(state === scaleU) {
-      baryU := alu.io.result
-      state := scaleV
-    }.elsewhen(state === scaleV) {
-      baryV := alu.io.result
-      state := scaleT
-    }.otherwise {
-      hitT := alu.io.result
+    alu.io.addEnable := !scalarWaiting
+    when(alu.io.addEnable) { scalarWaiting := true.B }
+    when(alu.io.addValid) {
+      barySum := alu.io.addResult
+      scalarWaiting := false.B
       state := evaluate
     }
   }
 
-  when(state === proceduralSlab) {
-    when(proceduralPhase === 0.U) {
-      proceduralDifference := alu.io.result
-      proceduralPhase := 1.U
-    }.elsewhen(proceduralPhase === 1.U) {
-      proceduralT0 := alu.io.result
-      proceduralPhase := 2.U
-    }.elsewhen(proceduralPhase === 2.U) {
-      proceduralDifference := alu.io.result
-      proceduralPhase := 3.U
-    }.otherwise {
-      val t1 = alu.io.result
+  when(state === proceduralSlab && proceduralCompareValid) {
+      val t1 = proceduralT1
       val axisParallel = proceduralParallel(proceduralAxis)
       val proceduralTMin = word(heldOperand.privateData, 0x30)
       val proceduralTMax = word(heldOperand.privateData, 0x34)
       val axisNear = Mux(axisParallel, proceduralTMin, fpMin(proceduralT0, t1))
       val axisFar = Mux(axisParallel, proceduralTMax, fpMax(proceduralT0, t1))
-      val nextNear = fpMax(proceduralNear, axisNear)
-      val nextFar = fpMin(proceduralFar, axisFar)
       val inside = !axisParallel ||
         (fpLe(proceduralMin(proceduralAxis), proceduralOrigin(proceduralAxis)) &&
           fpLe(proceduralOrigin(proceduralAxis), proceduralMax(proceduralAxis)))
-      val nextInside = proceduralInside && inside
+      // C0: sort this axis's two endpoints. All metadata follows the same cut.
+      proceduralAxisNear := axisNear
+      proceduralAxisFar := axisFar
+      proceduralAxisInside := inside
+      proceduralAxisLast := proceduralAxis === 2.U
       proceduralNumericFault := proceduralNumericFault ||
         (!axisParallel && (!fpFinite(proceduralT0) || !fpFinite(t1)))
-      when(proceduralAxis === 2.U) {
-        proceduralHit := nextInside && fpLe(nextNear, nextFar) &&
-          Mux(word(heldOperand.privateData, 0x3c)(8),
-            fpLt(nextNear, proceduralTMax), fpLe(nextNear, proceduralTMax))
-        state := evaluate
-      }.otherwise {
-        proceduralAxis := proceduralAxis + 1.U
-        proceduralPhase := 0.U
-        proceduralNear := nextNear
-        proceduralFar := nextFar
-        proceduralInside := nextInside
-      }
-    }
+  }
+  when(state === proceduralSlab && proceduralIntervalValid) {
+    // C1: update the running intersection, including the last axis. Endpoint
+    // pairs return every two cycles, so this one-cycle recurrence cannot clash.
+    proceduralNear := fpMax(proceduralNear, proceduralAxisNear)
+    proceduralFar := fpMin(proceduralFar, proceduralAxisFar)
+    proceduralInside := proceduralInside && proceduralAxisInside
+    when(proceduralAxisLast) { state := proceduralFinish }
+  }
+  when(state === proceduralFinish) {
+    // C2: decide the hit from registered interval bounds, not nested min/max.
+    proceduralHit := proceduralInside && fpLe(proceduralNear, proceduralFar) &&
+      fpLe(proceduralNear, word(heldOperand.privateData, 0x34))
+    state := evaluate
   }
 
   private val rayFlags = word(heldOperand.privateData, 0x38)
@@ -580,7 +740,7 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
   private val opacityCulled = (rayFlags(6) && effectiveOpaque) ||
     (rayFlags(7) && !effectiveOpaque)
   private val skipType = (triangle && rayFlags(8)) || (procedural && rayFlags(9))
-  private val primitiveStack = RtStackControl.unpack(heldOperand.control.stackControl)
+  private val primitiveStack = RtStackControl.unpack(heldOperand.stackControl)
   private val primitiveEntryMalformed =
     RtFrontierEntry.reservedMalformed(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.kind(heldOperand.selectedFrontierEntry) =/=
@@ -588,8 +748,7 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
       RtFrontierEntry.anchorValid(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.inclusive(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.domain(heldOperand.selectedFrontierEntry) =/=
-        primitiveStack.crossAs ||
-      heldOperand.selectedFrontierEntry(5, 3).orR
+        primitiveStack.crossAs
   private val proceduralBoundsMalformed = procedural && (
     (0 until 3).map(axis =>
       !fpFinite(word(heldOperand.globalData, axis * 4)) ||
@@ -603,12 +762,12 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
       (0 until 3).map(axis => !fpFinite(word(heldOperand.privateData, 0x60 + axis * 4))))
       .reduce(_ || _)
   private val triangleResultMalformed = triangle && values(24)(30, 0).orR &&
-    (!fpFinite(values(24)) || !fpFinite(baryU) || !fpFinite(baryV) ||
+    (!fpFinite(values(Det)) || !fpFinite(baryU) || !fpFinite(baryV) ||
       !fpFinite(hitT))
-  private val triangleHit = values(24)(30, 0).orR && fpFinite(values(24)) &&
+  private val triangleHit = values(Det)(30, 0).orR && fpFinite(values(Det)) &&
     fpLe(0.U(32.W), baryU) && fpLe(0.U(32.W), baryV) &&
-    fpLe(alu.io.result, "h3f800000".U) &&
-    fpLe(tMin, hitT) && Mux(hotControl(8), fpLt(hitT, tMax), fpLe(hitT, tMax)) &&
+    fpLe(barySum, "h3f800000".U) &&
+    fpLt(tMin, hitT) && fpLt(hitT, tMax) &&
     fpFinite(hitT)
 
   private val primitivePayload = Wire(new RtPrimitiveResultPayload)
@@ -617,8 +776,14 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
   primitivePayload.baryUBits := baryU
   primitivePayload.baryVBits := baryV
   primitivePayload.instanceMetadataRef := dword(heldOperand.privateData, 0x70)
+  // A VTAS V2 triangle leaf is itself the normalized vertex/primitive
+  // record.  Its raw +0x38 field points back to builder source geometry and
+  // is not the Software-PDS primitive_reference.  Procedural leaves retain
+  // their explicit application primitive reference at +0x30.
   primitivePayload.primitiveRef := Mux(triangle,
-    dword(heldOperand.globalData, 0x38), dword(heldOperand.globalData, 0x30))
+    dword(heldOperand.privateData, 0x58) +
+      (heldOperand.selectedFrontierEntry(31, 0) & "hfffffff8".U),
+    dword(heldOperand.globalData, 0x30))
   primitivePayload.instanceSbtContribution := word(heldOperand.privateData, 0x6c)
   primitivePayload.geometryIndex := Mux(triangle,
     word(heldOperand.globalData, 0x28), word(heldOperand.globalData, 0x1c))
@@ -631,12 +796,8 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
     procedural && !effectiveOpaque)
   primitivePayload.boundaryRayTmaxBits := tMax
 
-  // During evaluate, select ADD for the final u+v range check.
+  // The u+v result is registered before the final range/policy comparisons.
   when(state === evaluate) {
-    alu.io.a := baryU
-    alu.io.b := baryV
-    alu.io.subtract := false.B
-    alu.io.multiply := false.B
     val decodeFault = primitiveEntryMalformed || proceduralBoundsMalformed ||
       (procedural && proceduralNumericFault) || triangleInputsMalformed ||
       triangleResultMalformed
@@ -693,22 +854,24 @@ private object RtInstanceMicrocode {
 class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   extends RtComputeUnitBase {
   val io = IO(new Bundle {
-    val in = Flipped(Decoupled(new RtComputeOperand(params)))
+    val in = Flipped(Decoupled(new RtInstanceOperand(params)))
     val out = Decoupled(new RtInstanceUnitResult(params))
   })
   require(latency > 0)
   import RtInstanceMicrocode._
-  private val Seq(idle, diagnosticDelay, execute, divideX, captureX, divideY,
-    captureY, divideZ, captureZ, build, output) = Enum(11)
+  private val Seq(idle, diagnosticDelay, execute, drain, reciprocals, build, output) =
+    Enum(7)
   private val state = RegInit(idle)
   private val delay = RegInit(0.U(math.max(1, log2Ceil(latency + 1)).W))
-  private val heldOperand = Reg(new RtComputeOperand(params))
+  private val heldOperand = Reg(new RtInstanceOperand(params))
   private val heldResult = Reg(new RtInstanceUnitResult(params))
   private val values = Reg(Vec(28, UInt(32.W)))
+  private val valueReady = RegInit(VecInit(Seq.fill(28)(false.B)))
   private val reciprocal = Reg(Vec(3, UInt(32.W)))
   private val returning = RegInit(false.B)
   private val pc = RegInit(0.U(math.max(1, log2Ceil(program.length)).W))
-  private val dividerIssued = RegInit(false.B)
+  private val reciprocalIssueAxis = RegInit(0.U(2.W))
+  private val reciprocalCaptureAxis = RegInit(0.U(2.W))
 
   io.in.ready := state === idle
   io.out.valid := state === output
@@ -722,38 +885,50 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   private val destination = VecInit(program.map(_.destination.U(5.W)))(pc)
   private val sourceA = VecInit(program.map(_.a.U(5.W)))(pc)
   private val sourceB = VecInit(program.map(_.b.U(5.W)))(pc)
-  private val alu = Module(new RtFp32AddMul)
-  alu.io.a := values(sourceA)
-  alu.io.b := values(sourceB)
+  private val alu = Module(new RtFp32Dual)
+  alu.io.addA := values(sourceA)
+  alu.io.addB := values(sourceB)
+  alu.io.mulA := values(sourceA)
+  alu.io.mulB := values(sourceB)
   alu.io.subtract := operation === Sub.U
-  alu.io.multiply := operation === Mul.U
-
-  private val divideAxis = Mux(state === divideX, 0.U,
-    Mux(state === divideY, 1.U, 2.U))
-  // Use the same FloatDivSqrt block as Ventus SFU instead of maintaining a
-  // second RT-only division implementation.
-  private val divider = Module(new FloatDivSqrt)
-  divider.io.in.bits.a := "h3f800000".U
-  divider.io.in.bits.b := values(21.U + divideAxis)
-  divider.io.in.bits.c := 0.U
-  divider.io.in.bits.rm := 0.U
-  divider.io.in.bits.op := 0.U
-  divider.io.in.valid :=
-    (state === divideX || state === divideY || state === divideZ) && !dividerIssued
-  divider.io.out.ready := true.B
-  when(divider.io.in.fire) {
-    dividerIssued := true.B
+  // This microprogram reuses scratch destinations. Keep WAW ordering as well
+  // as RAW readiness; source operands are captured by the pipeline on launch.
+  private val destinationBusy = RegInit(VecInit(Seq.fill(28)(false.B)))
+  private val launch = state === execute && valueReady(sourceA) && valueReady(sourceB) &&
+    !destinationBusy(destination)
+  alu.io.addEnable := launch && operation =/= Mul.U
+  alu.io.mulEnable := launch && operation === Mul.U
+  private val addDestination = ShiftRegister(destination, RtFp32Pipeline.addLatency)
+  private val mulDestination = ShiftRegister(destination, RtFp32Pipeline.multiplyLatency)
+  when(alu.io.addValid) {
+    values(addDestination) := alu.io.addResult
+    valueReady(addDestination) := true.B
+    destinationBusy(addDestination) := false.B
   }
-  when(divider.io.out.fire) {
-    val direction = values(21.U + divideAxis)
-    val result = divider.io.out.bits.result
-    reciprocal(divideAxis) := Mux(direction(30, 0) === 0.U,
-      Cat(direction(31), "h7f7fffff".U(31.W)),
-      Mux(result(30, 23) === "hff".U,
-        Cat(result(31), "h7f7fffff".U(31.W)), result))
-    dividerIssued := false.B
-    state := Mux(state === divideX, divideY,
-      Mux(state === divideY, divideZ, build))
+  when(alu.io.mulValid) {
+    values(mulDestination) := alu.io.mulResult
+    valueReady(mulDestination) := true.B
+    destinationBusy(mulDestination) := false.B
+  }
+
+  // The RCP pipeline accepts x/y/z on consecutive cycles and returns them in
+  // order.  One Instance unit therefore retains one physical reciprocal
+  // datapath while reducing three serialized divider waits to one pipeline.
+  private val reciprocalUnit = Module(new RtFp32Reciprocal)
+  reciprocalUnit.io.in.bits := values(21.U + reciprocalIssueAxis)
+  reciprocalUnit.io.in.valid := state === reciprocals &&
+    reciprocalIssueAxis < 3.U
+  reciprocalUnit.io.out.ready := state === reciprocals
+  when(reciprocalUnit.io.in.fire) {
+    reciprocalIssueAxis := reciprocalIssueAxis + 1.U
+  }
+  when(reciprocalUnit.io.out.fire) {
+    reciprocal(reciprocalCaptureAxis) := reciprocalUnit.io.out.bits
+    when(reciprocalCaptureAxis === 2.U) {
+      state := build
+    }.otherwise {
+      reciprocalCaptureAxis := reciprocalCaptureAxis + 1.U
+    }
   }
 
   when(io.in.fire) {
@@ -761,12 +936,11 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     heldResult := 0.U.asTypeOf(heldResult)
     heldResult.header.requestControlIndex := io.in.bits.requestControlIndex
     heldResult.header.producerKind := RtProducerKind.Instance
-    heldResult.context.hardwareWarpId := io.in.bits.control.hardwareWarpId
-    heldResult.context.laneId := io.in.bits.control.laneId(params.laneIndexBits - 1, 0)
-    heldResult.context.postPopStackControl := io.in.bits.control.stackControl
-    heldResult.context.frontierSlotClass := io.in.bits.control.frontierSlotClass
-    heldResult.context.selectedFrontierEntry := io.in.bits.selectedFrontierEntry
-    heldResult.context.hotControlSnapshot := word(io.in.bits.privateData, 0x3c)
+    heldResult.context.postPopStackControl := io.in.bits.stackControl
+    heldResult.context.frontierSlotClass := io.in.bits.frontierSlotClass
+    heldResult.context.triggeringInstanceRef := io.in.bits.selectedFrontierEntry(31, 0)
+    heldResult.context.cullMask := word(io.in.bits.privateData, 0x3c)(7, 0)
+    heldResult.context.committedHit := word(io.in.bits.privateData, 0x3c)(8)
     when(io.in.bits.diagnosticOverride) {
       val legal = RtResultKind.isLegal(RtProducerKind.Instance,
         io.in.bits.resultKindCandidate)
@@ -783,8 +957,12 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
       heldResult.faultFacts := faultFacts(true.B, io.in.bits.faultClass)
       state := output
     }.otherwise {
-      val returnNow = RtStackControl.unpack(io.in.bits.control.stackControl).crossAs
+      val returnNow = RtStackControl.unpack(io.in.bits.stackControl).crossAs
       returning := returnNow
+      for (i <- 0 until 28) {
+        valueReady(i) := (i < 18).B
+        destinationBusy(i) := false.B
+      }
       for (axis <- 0 until 3) {
         values(axis) := word(io.in.bits.privateData, 0x40 + axis * 4)
         values(3 + axis) := word(io.in.bits.privateData, 0x60 + axis * 4)
@@ -802,12 +980,17 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     when(delay === 0.U) { state := output }
       .otherwise { delay := delay - 1.U }
   }
-  when(state === execute) {
-    values(destination) := alu.io.result
+  when(launch) {
+    valueReady(destination) := false.B
+    destinationBusy(destination) := true.B
     when(pc === (program.length - 1).U) {
-      dividerIssued := false.B
-      state := divideX
+      state := drain
     }.otherwise { pc := pc + 1.U }
+  }
+  when(state === drain && !destinationBusy.asUInt.orR) {
+      reciprocalIssueAxis := 0.U
+      reciprocalCaptureAxis := 0.U
+      state := reciprocals
   }
 
   private val transformedOrigin = VecInit((0 until 3).map(axis => values(18 + axis)))
@@ -827,8 +1010,8 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   private val rootType = rootRef(2, 0)
   private val rootOffset = rootRef & "hfffffff8".U
   private val rootBytes = Mux(rootType === 1.U, 128.U, 64.U)
-  private val rootAlignmentMalformed = Mux(rootType === 1.U,
-    rootRef(6, 3).orR, rootRef(5, 3).orR)
+  private val rootAlignmentMalformed = rootType === 1.U &&
+    rootRef(6, 3).orR
   private val rootRangeMalformed = rootOffset < nodeRegionOffset ||
     (rootOffset +& rootBytes) > (nodeRegionOffset +& nodeRegionSize)
   private val checksBlasHeader = !returning && !primaryNoBlasWork
@@ -856,8 +1039,7 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
       RtFrontierEntry.domain(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.anchorValid(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.inclusive(heldOperand.selectedFrontierEntry) ||
-      heldOperand.selectedFrontierEntry(2, 0) =/= 3.U ||
-      heldOperand.selectedFrontierEntry(6, 3).orR
+      heldOperand.selectedFrontierEntry(2, 0) =/= 3.U
 
   private val enterPayload = Wire(new RtInstanceEnterPayload)
   enterPayload := 0.U.asTypeOf(enterPayload)

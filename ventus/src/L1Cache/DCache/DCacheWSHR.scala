@@ -52,8 +52,11 @@ class DCacheWSHR(Depth:Int) extends Module{
   io.checkresult.Hit := (checkMatchMask.orR && !checkMatchPop) || checkMatchPush
   io.checkresult.HitIdx := Mux(checkMatchPush, io.pushedIdx, checkmatchIdx)
 
-  //pushReq.ready := !full
-  io.pushReq.ready := !valid.reduceTree(_ & _)
+  // A retiring acknowledgement can hand its slot directly to a new write in
+  // the same cycle.  This is required by the reserved escape slot: when the
+  // table is full, a dirty writeback must be able to advance on the cycle a
+  // prior write acknowledgement arrives.
+  io.pushReq.ready := !valid.reduceTree(_ & _) || io.popReq.valid
 
   val nextEntryIdx = valid.indexWhere((x: Bool) => x === false.B)
   val PopPushInSameCycle = io.pushReq.fire && io.popReq.fire
@@ -79,4 +82,3 @@ class DCacheWSHR(Depth:Int) extends Module{
   when(io.usedEntries > wshrMaxUsed){ wshrMaxUsed := io.usedEntries }
   dontTouch(wshrMaxUsed)
 }
-

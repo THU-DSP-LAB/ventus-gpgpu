@@ -422,7 +422,7 @@ class CSRexe extends Module {
   result_v.io.enq.bits.wvd := vCSR(io.in.bits.ctrl.wid).wb_isvec
   result_v.io.enq.bits.wb_wvd_rd := vCSR(io.in.bits.ctrl.wid).wb_wvd_rd
   result_v.io.enq.bits.warp_id := io.in.bits.ctrl.wid
-  result_v.io.enq.bits.wvd_mask:= VecInit.fill(num_thread)(true.B)
+  result_v.io.enq.bits.wvd_mask := io.in.bits.mask
 
   if(SPIKE_OUTPUT) result.io.enq.bits.spike_info.get:=io.in.bits.ctrl.spike_info.get
   if(SPIKE_OUTPUT) result_v.io.enq.bits.spike_info.get:=io.in.bits.ctrl.spike_info.get

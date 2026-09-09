@@ -12,6 +12,7 @@ import chisel3.util.{Cat, Fill, MuxLookup}
 class RtBoundaryFormatter extends Module {
   val io = IO(new Bundle {
     val projection = Input(new RtBoundaryProjection)
+    val pdsBaseAddress = Input(UInt(32.W))
     val facts = Output(new RtBoundaryFacts)
   })
 
@@ -24,13 +25,20 @@ class RtBoundaryFormatter extends Module {
   private val primitiveProjection =
     projection.kind === RtBoundaryProjectionKind.TriangleCandidate ||
       procedural || committed
+  // The current Ventus callback ABI exposes metadata[24] through the legacy
+  // need_software_opacity_test field.  Every non-opaque triangle boundary
+  // therefore sets it; procedural candidates use the producer's any-hit
+  // eligibility policy bit.  Committed triangle records keep it clear.
+  private val softwareOpacityTest =
+    projection.kind === RtBoundaryProjectionKind.TriangleCandidate ||
+      (procedural && primitive.policyFlags(0))
 
   io.facts := 0.U.asTypeOf(io.facts)
-  io.facts.pdsAddress := projection.pdsBaseAddress + Mux(committed,
+  io.facts.pdsAddress := io.pdsBaseAddress + Mux(committed,
     "hc0".U, "h60".U)
 
   private val metadata = Cat(0.U(6.W), committed,
-    procedural && primitive.policyFlags(0),
+    softwareOpacityTest,
     Mux(procedural, 0.U(8.W), 1.U(8.W)),
     Mux(procedural, 0.U(6.W), 8.U(6.W)),
     Mux(procedural, 0.U(8.W), primitive.hitKind),

@@ -9,6 +9,7 @@ import chisel3.util.{Decoupled, log2Ceil}
 
 case class RtTargetIssuePathParams(
   entryCount: Int,
+  bankCount: Int,
   slotCount: Int,
   target: Int,
   popFrontierOnIssue: Boolean,
@@ -18,12 +19,15 @@ case class RtTargetIssuePathParams(
 ) {
   require(entryCount > 0)
   require(slotCount > 0)
+  require(bankCount > 1)
+  require(entryCount % bankCount == 0)
   require(target >= 0 && target < 4)
   require(privateRequiredMask >= 0 && privateRequiredMask < 16)
   require(globalRequiredMask >= 0 && globalRequiredMask < 16)
   require((BigInt(1) << widths.requestIndexBits) >= entryCount)
 
   val slotIndexBits: Int = math.max(1, log2Ceil(slotCount))
+  val entriesPerBank: Int = entryCount / bankCount
 }
 
 class RtRequestControlUpdate(widths: RtV5BundleWidths) extends Bundle {
@@ -35,7 +39,7 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   private val slotParams = RtOperationSlotArrayParams(params.slotCount, params.widths)
 
   val io = IO(new Bundle {
-    val readyMask = Input(UInt(params.entryCount.W))
+    val bankReadyMask = Input(Vec(params.bankCount, UInt(params.entriesPerBank.W)))
     val requestReadIndex = Output(UInt(params.widths.requestIndexBits.W))
     val requestControl = Input(new RtRequestControlEntry(params.widths))
     val stateWrite = Decoupled(new RtRequestControlUpdate(params.widths))
@@ -50,18 +54,37 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   })
 
   private val requestSelector = Module(
-    new RtRoundRobinSelector(params.entryCount, params.widths.requestIndexBits)
+    new RtBankedRoundRobinSelector(
+      params.entryCount, params.bankCount, params.widths.requestIndexBits)
   )
   private val slots = Module(new RtOperationSlotArray(slotParams))
 
-  requestSelector.io.readyMask := io.readyMask
-  io.requestReadIndex := requestSelector.io.issue.bits
+  requestSelector.io.bankReadyMask := io.bankReadyMask
+  // S0 captures the owner explicitly: driving the read port from the
+  // selector's held-or-live mux still times RR -> Control read -> S1 proposal.
+  // The register isolates those cones without adding a preparation cycle.
+  private val selectedOwner = RegInit(0.U(params.widths.requestIndexBits.W))
+  io.requestReadIndex := selectedOwner
 
-  slots.io.reserve.valid := requestSelector.io.issue.valid && io.stateWrite.ready
-  slots.io.reserve.bits.ownerRequestIndex := requestSelector.io.issue.bits
+  // Select -> read/prepare -> atomic commit. The selector keeps its owner
+  // until the final transfer: neither preparation edge pops or reserves.
+  private val prepareStage = RegInit(0.U(2.W))
+  private val proposal = Reg(new RtRequestControlUpdate(params.widths))
+  private val proposalValid = prepareStage === 2.U
+  when(prepareStage === 0.U && requestSelector.io.issue.valid) {
+    selectedOwner := requestSelector.io.issue.bits
+    prepareStage := 1.U
+  }
+
+  slots.io.reserve.valid := proposalValid && io.stateWrite.ready
+  slots.io.reserve.bits.ownerRequestIndex := proposal.requestControlIndex
   slots.io.reserve.bits.privateRequiredMask := params.privateRequiredMask.U(4.W)
+  // stateWrite.ready is the atomic join of Control and initial-read ingress
+  // acceptance in RtProductionCore, not just permission to update Control.
+  slots.io.reserve.bits.privateIssuedMask := params.privateRequiredMask.U(4.W)
   slots.io.reserve.bits.globalRequiredMask := params.globalRequiredMask.U(4.W)
-  requestSelector.io.issue.ready := slots.io.reserve.ready && io.stateWrite.ready
+  requestSelector.io.issue.ready := proposalValid && slots.io.reserve.ready && io.stateWrite.ready
+  when(requestSelector.io.issue.fire) { prepareStage := 0.U }
 
   val oldStack = RtStackControl.unpack(io.requestControl.stackControl)
   val nextStack = Wire(new RtStackControlFields)
@@ -83,18 +106,31 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   nextControl.phase := RtRequestPhase.OperandWait
   nextControl.stackControl := RtStackControl.pack(nextStack)
 
-  io.stateWrite.valid := requestSelector.io.issue.valid && slots.io.reserve.ready
-  io.stateWrite.bits.requestControlIndex := requestSelector.io.issue.bits
-  io.stateWrite.bits.control := nextControl
+  when(prepareStage === 1.U) {
+    proposal.requestControlIndex := selectedOwner
+    proposal.control := nextControl
+    prepareStage := 2.U
+  }
+  io.stateWrite.valid := proposalValid && slots.io.reserve.ready
+  io.stateWrite.bits := proposal
   io.reservedSlotIndex := slots.io.reservedSlotIndex
 
-  when(requestSelector.io.issue.valid) {
+  when(prepareStage =/= 0.U) {
+    assert(requestSelector.io.issue.valid && selectedOwner === requestSelector.io.issue.bits,
+      "RT selected owner must remain held until atomic issue")
     assert(io.requestControl.phase === RtRequestPhase.Ready)
     assert(io.requestControl.target === params.target.U(RtTarget.width.W))
     if (params.popFrontierOnIssue) {
       assert(oldStack.stackCount =/= 0.U)
       assert(!oldStack.currentEntryValid)
     }
+  }
+  when(proposalValid) {
+    // Ready phase is exclusively owned by this target; a concurrent mutation
+    // would invalidate the prepared snapshot and is a contract violation.
+    assert(proposal.requestControlIndex === requestSelector.io.issue.bits)
+    assert(nextControl.asUInt === proposal.control.asUInt,
+      "RT prepared issue must not commit a stale Control snapshot")
   }
 
   slots.io.progress.valid := io.progress.valid

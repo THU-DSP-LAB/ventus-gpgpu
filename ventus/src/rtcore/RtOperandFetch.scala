@@ -5,23 +5,35 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, DecoupledIO, Fill, PopCount, PriorityEncoder,
+import chisel3.util.{Cat, Decoupled, DecoupledIO, Fill, PopCount, Queue,
   Valid, ValidIO, log2Ceil}
 
 class RtOperandReservation(core: RtCoreParams, slotCount: Int) extends Bundle {
   val slotIndex = UInt(math.max(1, log2Ceil(slotCount)).W)
   val ownerRequestIndex = UInt(core.widths.requestIndexBits.W)
-  val control = new RtRequestControlEntry(core.widths)
+  val context = new RtOperationContext
 }
 
-/** Current-port operand collector for the four independent target slot arrays.
+/** Read-only ingress descriptor: no payload, warp/lane identity or PDS address. */
+class RtInitialPrivateRead(core: RtCoreParams, destinationIndexBits: Int) extends Bundle {
+  val blockAddress = UInt(32.W)
+  val ownerRequestIndex = UInt(core.widths.requestIndexBits.W)
+  val destinationIndex = UInt(destinationIndexBits.W)
+  val fragmentValid = UInt(4.W)
+}
+
+/** Unified-memory operand collector for the four independent target slot arrays.
   *
-  * A destination slot is reserved before any packet is emitted.  This module
-  * stores the raw private/VTAS line beside that slot and serializes progress
+  * A destination slot and its initial private read are accepted atomically.
+  * The registered read ingress prevents a response before slot ownership is
+  * installed, and isolates scheduler acceptance from external memory ready.
+  * This module stores the raw private/VTAS line beside that slot and serializes progress
   * events so an accepted response can never race the corresponding issued
-  * mask update.  The current adapters support one physical RT transaction per
-  * port; this collector deliberately exposes only one new logical packet per
-  * cycle while preserving independent private/global outstanding state.
+  * mask update. Multiple unified Memory Unit transactions may be outstanding.
+  * Response routing is registered before payload/progress commit; the upstream
+  * Memory Unit retains its existing response holding until the final handshake.
+  * Scene fetch and response progress still use one event serializer;
+  * initial private issued masks are installed directly at slot reservation.
   */
 class RtOperandFetch(
   params: RtTargetSchedulerSetParams,
@@ -58,19 +70,55 @@ class RtOperandFetch(
     val primitiveUnitIssue = Flipped(Decoupled(new RtOperationSlotArrayOwnerEvent(slotParams(params.primitiveSlots))))
     val instanceUnitIssue = Flipped(Decoupled(new RtOperationSlotArrayOwnerEvent(slotParams(params.instanceSlots))))
     val frontierUnitIssue = Flipped(Decoupled(new RtOperationSlotArrayOwnerEvent(slotParams(params.frontierSlots))))
-    val operand = Vec(4, Decoupled(new RtComputeOperand(core)))
+    val nodeOperand = Decoupled(new RtNodeOperand(core))
+    val primitiveOperand = Decoupled(new RtPrimitiveOperand(core))
+    val instanceOperand = Decoupled(new RtInstanceOperand(core))
+    val frontierOperand = Decoupled(new RtFrontierOperand(core))
+    def operand = Seq(nodeOperand, primitiveOperand, instanceOperand, frontierOperand)
 
-    val privateRequest = Decoupled(new RtMemReq128(core, destinationIndexBits))
-    val privateResponse = Flipped(Decoupled(new RtMemRsp128(core, destinationIndexBits)))
-    val globalRequest = Decoupled(new RtMemReq128(core, destinationIndexBits))
-    val globalResponse = Flipped(Decoupled(new RtMemRsp128(core, destinationIndexBits)))
+    val initialPrivateRead = Flipped(Vec(4, Decoupled(new RtInitialPrivateRead(core, destinationIndexBits))))
+    val memoryRequest = Decoupled(new RtMemReq128(core, destinationIndexBits))
+    val memoryResponse = Flipped(Decoupled(new RtMemRsp128(core, destinationIndexBits)))
     val protocolFault = Decoupled(new RtProtocolFault(core.widths))
   })
+
+  // Four independent narrow target ingress credits allow different Control
+  // banks to reserve concurrently. No wide payload or backend-specific queue.
+  // flow=false installs the destination before any request can leave.
+  private val initialReads = Seq.fill(4)(Module(new Queue(
+    new RtInitialPrivateRead(core, destinationIndexBits), 1, pipe = false, flow = false)))
+  private val rayReads = Module(new RtResettableRRArbiter(
+    new RtInitialPrivateRead(core, destinationIndexBits), 4))
+  for (target <- 0 until 4) {
+    initialReads(target).io.enq <> io.initialPrivateRead(target)
+    rayReads.io.in(target) <> initialReads(target).io.deq
+    when(io.initialPrivateRead(target).fire) {
+      assert(io.initialPrivateRead(target).bits.fragmentValid.orR)
+    }
+  }
+  private val rayRequest = Wire(Decoupled(new RtMemReq128(core, destinationIndexBits)))
+  private val sceneRequest = Wire(Decoupled(new RtMemReq128(core, destinationIndexBits)))
+  private val requests = Module(new RtResettableRRArbiter(
+    new RtMemReq128(core, destinationIndexBits), 2))
+  requests.io.in(0) <> rayRequest
+  requests.io.in(1) <> sceneRequest
+  io.memoryRequest <> requests.io.out
+  rayRequest.valid := rayReads.io.out.valid
+  rayReads.io.out.ready := rayRequest.ready
+  rayRequest.bits := 0.U.asTypeOf(rayRequest.bits)
+  rayRequest.bits.accessKind := RtMemAccessKind.Shared
+  rayRequest.bits.operandRole := RtMemOperandRole.RayState
+  rayRequest.bits.blockAddress := rayReads.io.out.bits.blockAddress
+  rayRequest.bits.byteMask := Fill(128, 1.U(1.W))
+  rayRequest.bits.fragmentValid := rayReads.io.out.bits.fragmentValid
+  rayRequest.bits.destinationKind := RtMemDestinationKind.Operand
+  rayRequest.bits.ownerRequestIndex := rayReads.io.out.bits.ownerRequestIndex
+  rayRequest.bits.destinationIndex := rayReads.io.out.bits.destinationIndex
 
   private class SlotIdentity extends Bundle {
     val valid = Bool()
     val ownerRequestIndex = UInt(core.widths.requestIndexBits.W)
-    val control = new RtRequestControlEntry(core.widths)
+    val context = new RtOperationContext
   }
 
   private val nodeIdentity = RegInit(VecInit(Seq.fill(params.nodeSlots)(
@@ -93,6 +141,21 @@ class RtOperandFetch(
   private val instanceAuxReceived = RegInit(VecInit(Seq.fill(params.instanceSlots)(false.B)))
   private val instancePrimaryReceived = RegInit(VecInit(Seq.fill(params.instanceSlots)(false.B)))
   private val instancePrimaryMask = Reg(Vec(params.instanceSlots, UInt(4.W)))
+  // VTAS V2 only requires non-Box4 records to be eight-byte aligned.  A
+  // triangle/AABB or instance may therefore straddle two current 128-byte L1D
+  // packets.  These local stages assemble that record before unitIssue; the
+  // scheduler still observes exactly one logical global operand.
+  private val primaryNeedFirst = 0.U(3.W)
+  private val primaryWaitFirst = 1.U(3.W)
+  private val primaryNeedTail = 2.U(3.W)
+  private val primaryWaitTail = 3.U(3.W)
+  private val primaryComplete = 4.U(3.W)
+  private val primitivePrimaryStage = RegInit(VecInit(
+    Seq.fill(params.primitiveSlots)(0.U(3.W))))
+  private val primitiveFirstLine = Reg(Vec(params.primitiveSlots, UInt(1024.W)))
+  private val instancePrimaryStage = RegInit(VecInit(
+    Seq.fill(params.instanceSlots)(0.U(3.W))))
+  private val instanceFirstLine = Reg(Vec(params.instanceSlots, UInt(1024.W)))
 
   private def capture(count: Int, reservation: ValidIO[RtOperandReservation],
                       identity: Vec[SlotIdentity]): Unit = {
@@ -101,32 +164,24 @@ class RtOperandFetch(
       assert(reservation.bits.slotIndex < count.U)
       identity(slot).valid := true.B
       identity(slot).ownerRequestIndex := reservation.bits.ownerRequestIndex
-      identity(slot).control := reservation.bits.control
+      identity(slot).context := reservation.bits.context
     }
   }
   capture(params.nodeSlots, io.nodeReservation, nodeIdentity)
   capture(params.primitiveSlots, io.primitiveReservation, primitiveIdentity)
   capture(params.instanceSlots, io.instanceReservation, instanceIdentity)
   capture(params.frontierSlots, io.frontierReservation, frontierIdentity)
-  when(io.nodeReservation.valid) {
-    val slot = narrowSlot(io.nodeReservation.bits.slotIndex, params.nodeSlots)
-    nodePrivate(slot) := 0.U
-    nodeGlobal(slot) := 0.U
-  }
+  // Raw payload is overwritten by a complete logical response before normal
+  // unit issue. Reservation initializes ownership/masks, not thousands of
+  // don't-care data bits. In particular, late bank-arbiter ready must not
+  // drive a payload-wide clear tree. Staged first lines are read only in Tail.
   when(io.primitiveReservation.valid) {
     val slot = narrowSlot(io.primitiveReservation.bits.slotIndex, params.primitiveSlots)
-    primitivePrivate(slot) := 0.U
-    primitiveGlobal(slot) := 0.U
+    primitivePrimaryStage(slot) := primaryNeedFirst
   }
   when(io.instanceReservation.valid) {
     val slot = narrowSlot(io.instanceReservation.bits.slotIndex, params.instanceSlots)
-    instancePrivate(slot) := 0.U
-    instanceGlobal(slot) := 0.U
-    instanceAuxiliary(slot) := 0.U
-  }
-  when(io.frontierReservation.valid) {
-    frontierPrivate(narrowSlot(io.frontierReservation.bits.slotIndex,
-      params.frontierSlots)) := 0.U
+    instancePrimaryStage(slot) := primaryNeedFirst
   }
   private val reservedInstanceSlot = narrowSlot(
     io.instanceReservation.bits.slotIndex, params.instanceSlots)
@@ -184,20 +239,41 @@ class RtOperandFetch(
     val target = UInt(RtTarget.width.W)
     val slotIndex = UInt(destinationIndexBits.W)
     val ownerRequestIndex = UInt(core.widths.requestIndexBits.W)
-    val isPrivate = Bool()
     val isAuxiliary = Bool()
+    val isStagedRecord = Bool()
+    val isRecordTail = Bool()
     val fragmentValid = UInt(4.W)
+    val logicalFragmentValid = UInt(4.W)
+    val addressBase = UInt(32.W)
+    val addressOffset = UInt(32.W)
     val blockAddress = UInt(32.W)
   }
 
-  private val candidates = Wire(Vec(flatCount * 2 + params.instanceSlots, new PacketCandidate))
+  private val candidates = Wire(Vec(flatCount + params.instanceSlots, new PacketCandidate))
   candidates.foreach(_ := 0.U.asTypeOf(new PacketCandidate))
   private var candidateBase = 0
 
-  private def selectedEntry(data: UInt, control: RtRequestControlEntry): UInt = {
+  private def selectedEntry(data: UInt, control: RtOperationContext): UInt = {
     val entries = VecInit((0 until 6).map(slot => data(slot * 64 + 63, slot * 64)))
     val stack = RtStackControl.unpack(control.stackControl)
     entries(Mux(stack.currentEntryValid, stack.currentEntrySlot, stack.stackTopPtr))
+  }
+
+  private def selectedObjectAddress(
+    target: Int,
+    privateLine: UInt,
+    control: RtOperationContext
+  ): UInt = {
+    val entry = selectedEntry(privateLine, control)
+    val activeAsBase = privateLine(0x5f * 8 + 7, 0x58 * 8)
+    val activeInstanceRef = privateLine(0x77 * 8 + 7, 0x70 * 8)
+    val byteOffset = entry(31, 0) & "hfffffff8".U
+    if (target == RtTarget.InstanceValue) {
+      Mux(RtStackControl.unpack(control.stackControl).crossAs,
+        activeInstanceRef, activeAsBase + byteOffset)
+    } else {
+      activeAsBase + byteOffset
+    }
   }
 
   private def installCandidates(
@@ -208,44 +284,50 @@ class RtOperandFetch(
     privateData: Vec[UInt]
   ): Unit = {
     for (slot <- 0 until count) {
-      val privateIndex = (candidateBase + slot) * 2
-      val globalIndex = privateIndex + 1
+      val globalIndex = candidateBase + slot
       val collecting = status(slot).state === RtOperationSlotState.ReservedCollecting &&
         identity(slot).valid && identity(slot).ownerRequestIndex === status(slot).ownerRequestIndex &&
         !status(slot).accessFault
-      val privatePending = status(slot).privateRequiredMask & ~status(slot).privateIssuedMask
       val globalPending = status(slot).globalRequiredMask & ~status(slot).globalIssuedMask
       val privateComplete = status(slot).privateReceivedMask === status(slot).privateRequiredMask
       val privateLine = privateData(slot).pad(1024)
-      val entry = selectedEntry(privateLine, identity(slot).control)
-      val activeAsBase = privateLine(0x5f * 8 + 7, 0x58 * 8)
-      val activeInstanceRef = privateLine(0x77 * 8 + 7, 0x70 * 8)
-      val byteOffset = entry(31, 0) & "hfffffff8".U
-      val objectAddress = if (target == RtTarget.InstanceValue) {
-        Mux(RtStackControl.unpack(identity(slot).control.stackControl).crossAs,
-          activeInstanceRef, activeAsBase + byteOffset)
+      // Only the low seven bits are needed to decide record staging. Keep
+      // the full address addition after the candidate-selection register.
+      val entry = selectedEntry(privateLine, identity(slot).context)
+      val crossAs = (target == RtTarget.InstanceValue).B &&
+        RtStackControl.unpack(identity(slot).context.stackControl).crossAs
+      val addressBase = Mux(crossAs, privateLine(0x73 * 8 + 7, 0x70 * 8),
+        privateLine(0x5b * 8 + 7, 0x58 * 8))
+      val addressOffset = Mux(crossAs, 0.U(32.W), entry(31, 0) & "hfffffff8".U)
+      val recordOffset = (addressBase(6, 0) + addressOffset(6, 0))(6, 0)
+      val stagedTarget = target == RtTarget.PrimitiveValue ||
+        target == RtTarget.InstanceValue
+      val primaryStage = if (target == RtTarget.PrimitiveValue) {
+        primitivePrimaryStage(slot)
+      } else if (target == RtTarget.InstanceValue) {
+        instancePrimaryStage(slot)
       } else {
-        activeAsBase + byteOffset
+        primaryComplete
       }
-      val globalAddress = objectAddress(31, 0) & "hffffff80".U
+      val stagedRecord = (if (stagedTarget) recordOffset.orR else false.B)
+      val stagedNeedsPacket = stagedRecord &&
+        (primaryStage === primaryNeedFirst || primaryStage === primaryNeedTail)
+      val ordinaryNeedsPacket = !stagedRecord && globalPending.orR
 
-      candidates(privateIndex).valid := collecting && privatePending.orR
-      candidates(privateIndex).target := target.U
-      candidates(privateIndex).slotIndex := slot.U
-      candidates(privateIndex).ownerRequestIndex := status(slot).ownerRequestIndex
-      candidates(privateIndex).isPrivate := true.B
-      candidates(privateIndex).isAuxiliary := false.B
-      candidates(privateIndex).fragmentValid := privatePending
-      candidates(privateIndex).blockAddress := identity(slot).control.privateSlotAddress
-
-      candidates(globalIndex).valid := collecting && privateComplete && globalPending.orR
+      candidates(globalIndex).valid := collecting && privateComplete &&
+        (ordinaryNeedsPacket || stagedNeedsPacket)
       candidates(globalIndex).target := target.U
       candidates(globalIndex).slotIndex := slot.U
       candidates(globalIndex).ownerRequestIndex := status(slot).ownerRequestIndex
-      candidates(globalIndex).isPrivate := false.B
       candidates(globalIndex).isAuxiliary := false.B
-      candidates(globalIndex).fragmentValid := globalPending
-      candidates(globalIndex).blockAddress := globalAddress
+      candidates(globalIndex).isStagedRecord := stagedRecord
+      candidates(globalIndex).isRecordTail := stagedRecord &&
+        primaryStage === primaryNeedTail
+      candidates(globalIndex).fragmentValid := Mux(stagedRecord, "hf".U,
+        globalPending)
+      candidates(globalIndex).logicalFragmentValid := globalPending
+      candidates(globalIndex).addressBase := addressBase
+      candidates(globalIndex).addressOffset := addressOffset
     }
     candidateBase += count
   }
@@ -261,10 +343,10 @@ class RtOperandFetch(
   // A live instance enter reads the 80-byte BLAS header after the immutable
   // instance node.  Return operations and visibility-masked instances do not
   // need this second packet.
-  private val auxiliaryBase = flatCount * 2
+  private val auxiliaryBase = flatCount
   for (slot <- 0 until params.instanceSlots) {
     val candidateIndex = auxiliaryBase + slot
-    val stack = RtStackControl.unpack(instanceIdentity(slot).control.stackControl)
+    val stack = RtStackControl.unpack(instanceIdentity(slot).context.stackControl)
     val visibility = instanceGlobal(slot)(0x0c * 8 + 7, 0x0c * 8)
     val cullMask = instancePrivate(slot)(0x3c * 8 + 7, 0x3c * 8)
     val blasBase = instanceGlobal(slot)(63, 0)
@@ -277,68 +359,129 @@ class RtOperandFetch(
     candidates(candidateIndex).target := RtTarget.Instance
     candidates(candidateIndex).slotIndex := slot.U
     candidates(candidateIndex).ownerRequestIndex := io.instanceStatus(slot).ownerRequestIndex
-    candidates(candidateIndex).isPrivate := false.B
     candidates(candidateIndex).isAuxiliary := true.B
     candidates(candidateIndex).fragmentValid := "b0111".U
-    candidates(candidateIndex).blockAddress := blasBase(31, 0) & "hffffff80".U
+    candidates(candidateIndex).addressBase := blasBase(31, 0)
   }
 
   private val candidateMask = VecInit(candidates.map(_.valid)).asUInt
-  private val responseWaiting = io.privateResponse.valid || io.globalResponse.valid
+  private val responseWaiting = io.memoryResponse.valid
   private val canStartPacket = !progressValid && !faultValid && !responseWaiting
+  private val packetValid = RegInit(false.B)
+  private val packet = Reg(new PacketCandidate)
+  private val addressStage = RegInit(0.U(2.W))
+  private val addressInput = Reg(new PacketCandidate)
+  private val candidateIndex = Reg(UInt(math.max(1, log2Ceil(candidates.length)).W))
+  private val addressLow = Reg(UInt(18.W))
+  private val addressHigh = Reg(UInt(17.W))
   private val packetSelector = Module(new RtRoundRobinSelector(
     candidates.length, math.max(1, log2Ceil(candidates.length))))
-  // Do not present candidates while a progress event or response owns this
-  // serializer.  Otherwise RtRoundRobinSelector may hold only a candidate
-  // index across the progress update, then re-read that slot after its pending
-  // mask has become zero and emit a stale zero-fragment packet.
-  packetSelector.io.readyMask := Mux(canStartPacket, candidateMask, 0.U)
-  private val selectedCandidateIndex = packetSelector.io.issue.bits
-  private val candidate = candidates(selectedCandidateIndex)
+  // First register selection, then read the selected descriptor. Eligibility
+  // and RR arbitration must not feed the wide metadata mux in the same cycle.
+  // The slot cannot complete/reallocate while this unissued operand is missing.
+  // Snapshot the complete global candidate before it reaches memory arbitration.
+  // A response may then update the live slot while this packet is
+  // backpressured without changing the held request fields.  Response
+  // priority is required to drain older owners on the unified response channel.
+  private val canSelectPacket = canStartPacket && !packetValid && addressStage === 0.U
+  packetSelector.io.readyMask := Mux(canSelectPacket, candidateMask, 0.U)
+  private val candidate = candidates(candidateIndex)
+  private val activePacket = packet
+  private val packetAvailable = packetValid
+  packetSelector.io.issue.ready := canSelectPacket
 
-  io.privateRequest.valid := canStartPacket && packetSelector.io.issue.valid && candidate.isPrivate
-  io.globalRequest.valid := canStartPacket && packetSelector.io.issue.valid && !candidate.isPrivate
-  Seq(io.privateRequest, io.globalRequest).foreach { request =>
-    request.bits := 0.U.asTypeOf(request.bits)
-    request.bits.blockAddress := candidate.blockAddress
-    request.bits.isWrite := false.B
-    request.bits.byteMask := Fill(128, 1.U(1.W))
-    request.bits.fragmentValid := candidate.fragmentValid
-    request.bits.destinationKind := RtMemDestinationKind.Operand
-    request.bits.ownerRequestIndex := candidate.ownerRequestIndex
-    request.bits.destinationIndex := candidate.slotIndex
+  // RtResettableRRArbiter explicitly tolerates a selected producer pausing
+  // valid.  Pause this buffered request while an older response or its
+  // progress event owns the serializer; packet itself remains stable.
+  sceneRequest.valid := packetAvailable && canStartPacket
+  sceneRequest.bits := 0.U.asTypeOf(sceneRequest.bits)
+  sceneRequest.bits.accessKind := RtMemAccessKind.Global
+  sceneRequest.bits.operandRole := Mux(activePacket.isAuxiliary,
+    RtMemOperandRole.Auxiliary, RtMemOperandRole.Scene)
+  sceneRequest.bits.blockAddress := activePacket.blockAddress
+  sceneRequest.bits.byteMask := Fill(128, 1.U(1.W))
+  sceneRequest.bits.fragmentValid := activePacket.fragmentValid
+  sceneRequest.bits.destinationKind := RtMemDestinationKind.Operand
+  sceneRequest.bits.ownerRequestIndex := activePacket.ownerRequestIndex
+  sceneRequest.bits.destinationIndex := activePacket.slotIndex
+
+  private val packetFire = sceneRequest.fire
+  // A real pipeline cut, not a zero-latency skid bypass. Selection owns this
+  // one pending descriptor until memory fire; issued masks still change only
+  // on that fire. Address arithmetic is modulo the existing 32-bit port width.
+  when(packetSelector.io.issue.fire) {
+    candidateIndex := packetSelector.io.issue.bits
+    addressStage := 3.U
   }
-
-  private val packetFire = io.privateRequest.fire || io.globalRequest.fire
-  when(io.privateRequest.valid || io.globalRequest.valid) {
-    assert(candidate.fragmentValid.orR,
+  when(addressStage === 3.U) {
+    assert(candidate.valid, "RT selected operand must remain pending until descriptor capture")
+    addressInput := candidate
+    addressStage := 1.U
+  }
+  when(addressStage === 1.U) {
+    // The optional tail contributes before alignment. Retain TWO carry bits:
+    // 0xffff + 0xffff + 128 can overflow a 17-bit intermediate.
+    addressLow := (addressInput.addressBase(15, 0) +&
+      addressInput.addressOffset(15, 0)) +& Mux(addressInput.isRecordTail, 128.U, 0.U)
+    addressHigh := addressInput.addressBase(31, 16) +& addressInput.addressOffset(31, 16)
+    addressStage := 2.U
+  }
+  when(addressStage === 2.U) {
+    val high = addressHigh + addressLow(17, 16)
+    packetValid := true.B
+    packet := addressInput
+    packet.blockAddress := Cat(high(15, 0), addressLow(15, 7), 0.U(7.W))
+    addressStage := 0.U
+  }
+  when(sceneRequest.valid) {
+    assert(activePacket.fragmentValid.orR,
       "RT operand fetch must never issue a zero-fragment packet")
   }
-  packetSelector.io.issue.ready := packetFire
   when(packetFire) {
-    when(candidate.isAuxiliary) {
-      instanceAuxIssued(narrowSlot(candidate.slotIndex, params.instanceSlots)) := true.B
+    packetValid := false.B
+    when(activePacket.isStagedRecord) {
+      when(activePacket.target === RtTarget.Primitive) {
+        val slot = narrowSlot(activePacket.slotIndex, params.primitiveSlots)
+        primitivePrimaryStage(slot) := Mux(activePacket.isRecordTail,
+          primaryWaitTail, primaryWaitFirst)
+      }.otherwise {
+        val slot = narrowSlot(activePacket.slotIndex, params.instanceSlots)
+        instancePrimaryStage(slot) := Mux(activePacket.isRecordTail,
+          primaryWaitTail, primaryWaitFirst)
+      }
+      // One or two physical lines implement one logical operand.  Publish the
+      // logical issued mask once, with the first physical request.
+      when(!activePacket.isRecordTail) {
+        progressValid := true.B
+        progressEvent.target := activePacket.target
+        progressEvent.slotIndex := activePacket.slotIndex
+        progressEvent.update := 0.U.asTypeOf(progressEvent.update)
+        progressEvent.update.globalIssuedMask := activePacket.logicalFragmentValid
+      }
+    }.elsewhen(activePacket.isAuxiliary) {
+      instanceAuxIssued(narrowSlot(activePacket.slotIndex, params.instanceSlots)) := true.B
     }.otherwise {
       progressValid := true.B
-      progressEvent.target := candidate.target
-      progressEvent.slotIndex := candidate.slotIndex
+      progressEvent.target := activePacket.target
+      progressEvent.slotIndex := activePacket.slotIndex
       progressEvent.update := 0.U.asTypeOf(progressEvent.update)
-      when(candidate.isPrivate) {
-        progressEvent.update.privateIssuedMask := candidate.fragmentValid
-      }.otherwise {
-        progressEvent.update.globalIssuedMask := candidate.fragmentValid
-      }
+      progressEvent.update.globalIssuedMask := activePacket.fragmentValid
     }
   }
 
-  // At most one memory response is consumed per cycle.  Private response gets
-  // priority only for this cycle; its physical port has one RT owner, so the
-  // global port necessarily makes progress once this event is recorded.
-  private val takePrivateResponse = io.privateResponse.valid
-  private val responseValid = io.privateResponse.valid || io.globalResponse.valid
-  private val responseBits = Mux(takePrivateResponse, io.privateResponse.bits, io.globalResponse.bits)
-  io.privateResponse.ready := !progressValid && !faultValid
-  io.globalResponse.ready := !progressValid && !faultValid && !io.privateResponse.valid
+  // Return role, not backend placement, selects the consumer payload.
+  private val takePrivateResponse = io.memoryResponse.bits.operandRole === RtMemOperandRole.RayState
+  private val responseValid = io.memoryResponse.valid
+  private val responseBits = io.memoryResponse.bits
+  private val responseRouteValid = RegInit(false.B)
+  private val responseTargets = Reg(UInt(4.W))
+  private val responseMatches = Reg(Bool())
+  private val responseSlot = Reg(UInt(destinationIndexBits.W))
+  private val responseOwner = Reg(UInt(core.widths.requestIndexBits.W))
+  // R0 only captures a narrow route. It does not consume the response or
+  // publish received masks; ready stays low until R1 can commit. No wide
+  // payload copy and no consume/refill combinational ready bypass.
+  io.memoryResponse.ready := responseRouteValid && !progressValid && !faultValid
 
   private val flatMatches = Wire(Vec(flatCount, Bool()))
   private var matchBase = 0
@@ -357,51 +500,153 @@ class RtOperandFetch(
   installMatches(params.primitiveSlots, io.primitiveStatus)
   installMatches(params.instanceSlots, io.instanceStatus)
   installMatches(params.frontierSlots, io.frontierStatus)
-  private val responseMatches = flatMatches.asUInt.orR
-  private val responseMatchIndex = PriorityEncoder(flatMatches.asUInt)
-
-  when(responseValid && !progressValid && !faultValid) {
+  private val primitiveBase = params.nodeSlots
+  private val instanceBase = primitiveBase + params.primitiveSlots
+  private val frontierBase = instanceBase + params.instanceSlots
+  when(responseValid && !responseRouteValid && !progressValid && !faultValid) {
     assert(PopCount(flatMatches) <= 1.U,
       "RT operand response must have exactly one target-slot owner")
+    responseRouteValid := true.B
+    responseMatches := flatMatches.asUInt.orR
+    responseTargets := Cat(
+      flatMatches.asUInt(flatCount - 1, frontierBase).orR,
+      flatMatches.asUInt(frontierBase - 1, instanceBase).orR,
+      flatMatches.asUInt(instanceBase - 1, primitiveBase).orR,
+      flatMatches.asUInt(primitiveBase - 1, 0).orR)
+    // destinationIndex already is the target-local slot. Do not encode a
+    // flat 68-entry match, classify ranges, then subtract a target base.
+    responseSlot := responseBits.destinationIndex
+    responseOwner := responseBits.ownerRequestIndex
   }
+  when(responseRouteValid) {
+    assert(responseValid && responseBits.ownerRequestIndex === responseOwner &&
+      responseBits.destinationIndex === responseSlot,
+      "RT response producer must hold its owner until response commit")
+  }
+  private val nodeResponse = responseTargets(0)
+  private val primitiveResponse = responseTargets(1)
+  private val instanceResponse = responseTargets(2)
+  private val frontierResponse = responseTargets(3)
 
-  private def responseInRange(base: Int, count: Int): Bool =
-    responseMatchIndex >= base.U && responseMatchIndex < (base + count).U
-
-  private val nodeResponse = responseInRange(0, params.nodeSlots)
-  private val primitiveBase = params.nodeSlots
-  private val primitiveResponse = responseInRange(primitiveBase, params.primitiveSlots)
-  private val instanceBase = primitiveBase + params.primitiveSlots
-  private val instanceResponse = responseInRange(instanceBase, params.instanceSlots)
-  private val frontierBase = instanceBase + params.instanceSlots
-  private val frontierResponse = responseInRange(frontierBase, params.frontierSlots)
-
-  when((io.privateResponse.fire || io.globalResponse.fire)) {
-    when(!responseMatches || responseBits.destinationKind =/= RtMemDestinationKind.Operand) {
+  when(io.memoryResponse.fire) {
+    responseRouteValid := false.B
+    when(!responseMatches || responseBits.destinationKind =/= RtMemDestinationKind.Operand ||
+      responseBits.isWriteAck || responseBits.operandRole > RtMemOperandRole.Auxiliary) {
       faultValid := true.B
       faultBits := 0.U.asTypeOf(faultBits)
       faultBits.cause := "h07".U
     }.otherwise {
-      val localSlot = Mux(nodeResponse, responseMatchIndex,
-        Mux(primitiveResponse, responseMatchIndex - primitiveBase.U,
-          Mux(instanceResponse, responseMatchIndex - instanceBase.U,
-            responseMatchIndex - frontierBase.U)))
+      val localSlot = responseSlot
       val nodeSlot = narrowSlot(localSlot, params.nodeSlots)
       val primitiveSlot = narrowSlot(localSlot, params.primitiveSlots)
       val instanceSlot = narrowSlot(localSlot, params.instanceSlots)
       val frontierSlot = narrowSlot(localSlot, params.frontierSlots)
+      val primitiveAddress = selectedObjectAddress(RtTarget.PrimitiveValue,
+        primitivePrivate(primitiveSlot), primitiveIdentity(primitiveSlot).context)
+      val primitiveOffset = primitiveAddress(6, 0)
+      val primitiveWaitingFirst =
+        primitivePrimaryStage(primitiveSlot) === primaryWaitFirst
+      val primitiveWaitingTail =
+        primitivePrimaryStage(primitiveSlot) === primaryWaitTail
+      val stagedPrimitiveResponse = primitiveResponse && !takePrivateResponse &&
+        (primitiveWaitingFirst || primitiveWaitingTail)
+      val primitiveCrosses = primitiveOffset > 64.U
+      val primitiveLowLine = Mux(primitiveWaitingTail,
+        primitiveFirstLine(primitiveSlot), responseBits.data)
+      val primitiveHighLine = Mux(primitiveWaitingTail,
+        responseBits.data, 0.U)
+      val assembledPrimitive =
+        (Cat(primitiveHighLine, primitiveLowLine) >>
+          (primitiveOffset << 3))(511, 0)
+
+      val instanceAddress = selectedObjectAddress(RtTarget.InstanceValue,
+        instancePrivate(instanceSlot), instanceIdentity(instanceSlot).context)
+      val instanceOffset = instanceAddress(6, 0)
+      val instanceWaitingFirst =
+        instancePrimaryStage(instanceSlot) === primaryWaitFirst
+      val instanceWaitingTail =
+        instancePrimaryStage(instanceSlot) === primaryWaitTail
+      val stagedInstanceResponse = instanceResponse && !takePrivateResponse &&
+        (instanceWaitingFirst || instanceWaitingTail)
+      val instanceLowLine = Mux(instanceWaitingTail,
+        instanceFirstLine(instanceSlot), responseBits.data)
+      val instanceHighLine = Mux(instanceWaitingTail,
+        responseBits.data, 0.U)
+      val assembledInstance =
+        (Cat(instanceHighLine, instanceLowLine) >>
+          (instanceOffset << 3))(1023, 0)
       val instanceAuxiliaryResponse = instanceResponse && !takePrivateResponse &&
         instancePrimaryReceived(instanceSlot) && instanceAuxIssued(instanceSlot) &&
         !instanceAuxReceived(instanceSlot)
-      val primaryStack = RtStackControl.unpack(instanceIdentity(instanceSlot).control.stackControl)
+      val primaryStack = RtStackControl.unpack(instanceIdentity(instanceSlot).context.stackControl)
       val primaryVisibility = responseBits.data(0x0c * 8 + 7, 0x0c * 8)
       val primaryCullMask = instancePrivate(instanceSlot)(0x3c * 8 + 7, 0x3c * 8)
       val primaryBlasBase = responseBits.data(63, 0)
       val instancePrimaryNeedsHeader = instanceResponse && !takePrivateResponse &&
         !instanceAuxiliaryResponse && !responseBits.accessFault && !primaryStack.crossAs &&
         (primaryVisibility & primaryCullMask).orR && primaryBlasBase.orR
+      val assembledVisibility = assembledInstance(0x0c * 8 + 7, 0x0c * 8)
+      val assembledBlasBase = assembledInstance(63, 0)
+      val stagedInstanceNeedsHeader = stagedInstanceResponse && instanceWaitingTail &&
+        !responseBits.accessFault && !primaryStack.crossAs &&
+        (assembledVisibility & primaryCullMask).orR && assembledBlasBase.orR
 
-      when(instancePrimaryNeedsHeader) {
+      when(stagedPrimitiveResponse) {
+        when(responseBits.accessFault) {
+          primitivePrimaryStage(primitiveSlot) := primaryComplete
+          progressValid := true.B
+          progressEvent.target := RtTarget.Primitive
+          progressEvent.slotIndex := localSlot
+          progressEvent.update := 0.U.asTypeOf(progressEvent.update)
+          progressEvent.update.globalReceivedMask :=
+            io.primitiveStatus(primitiveSlot).globalRequiredMask
+          progressEvent.update.accessFault := true.B
+          progressEvent.update.faultClass := "h04".U
+        }.elsewhen(primitiveWaitingFirst && primitiveCrosses) {
+          primitiveFirstLine(primitiveSlot) := responseBits.data
+          primitivePrimaryStage(primitiveSlot) := primaryNeedTail
+        }.otherwise {
+          primitiveGlobal(primitiveSlot) := assembledPrimitive
+          primitivePrimaryStage(primitiveSlot) := primaryComplete
+          progressValid := true.B
+          progressEvent.target := RtTarget.Primitive
+          progressEvent.slotIndex := localSlot
+          progressEvent.update := 0.U.asTypeOf(progressEvent.update)
+          progressEvent.update.globalReceivedMask :=
+            io.primitiveStatus(primitiveSlot).globalRequiredMask
+        }
+      }.elsewhen(stagedInstanceResponse) {
+        when(responseBits.accessFault) {
+          instancePrimaryStage(instanceSlot) := primaryComplete
+          progressValid := true.B
+          progressEvent.target := RtTarget.Instance
+          progressEvent.slotIndex := localSlot
+          progressEvent.update := 0.U.asTypeOf(progressEvent.update)
+          progressEvent.update.globalReceivedMask :=
+            io.instanceStatus(instanceSlot).globalRequiredMask
+          progressEvent.update.accessFault := true.B
+          progressEvent.update.faultClass := "h04".U
+        }.elsewhen(instanceWaitingFirst) {
+          // Every non-zero-offset 128-byte instance spans two current lines.
+          instanceFirstLine(instanceSlot) := responseBits.data
+          instancePrimaryStage(instanceSlot) := primaryNeedTail
+        }.elsewhen(stagedInstanceNeedsHeader) {
+          instanceGlobal(instanceSlot) := assembledInstance
+          instancePrimaryStage(instanceSlot) := primaryComplete
+          instancePrimaryReceived(instanceSlot) := true.B
+          instancePrimaryMask(instanceSlot) :=
+            io.instanceStatus(instanceSlot).globalRequiredMask
+        }.otherwise {
+          instanceGlobal(instanceSlot) := assembledInstance
+          instancePrimaryStage(instanceSlot) := primaryComplete
+          progressValid := true.B
+          progressEvent.target := RtTarget.Instance
+          progressEvent.slotIndex := localSlot
+          progressEvent.update := 0.U.asTypeOf(progressEvent.update)
+          progressEvent.update.globalReceivedMask :=
+            io.instanceStatus(instanceSlot).globalRequiredMask
+        }
+      }.elsewhen(instancePrimaryNeedsHeader) {
         // The operation-slot global response is acknowledged only after the
         // referenced BLAS header has returned, keeping unitIssue closed.
         instanceGlobal(instanceSlot) := responseBits.data
@@ -445,8 +690,8 @@ class RtOperandFetch(
     }
   }
 
-  private def connectOperand(
-    producer: Int,
+  private def connectOperand[T <: RtOperationOperand](
+    out: DecoupledIO[T],
     count: Int,
     issue: DecoupledIO[RtOperationSlotArrayOwnerEvent],
     identity: Vec[SlotIdentity],
@@ -454,7 +699,6 @@ class RtOperandFetch(
     globalData: Vec[UInt],
     auxiliaryData: Vec[UInt]
   ): Unit = {
-    val out = io.operand(producer)
     val indexInRange = issue.bits.slotIndex < count.U
     val issueSlot = narrowSlot(issue.bits.slotIndex, count)
     val selected = identity(issueSlot)
@@ -463,13 +707,23 @@ class RtOperandFetch(
       selected.ownerRequestIndex === issue.bits.ownerRequestIndex
     out.bits := 0.U.asTypeOf(out.bits)
     out.bits.requestControlIndex := issue.bits.ownerRequestIndex
-    out.bits.control := selected.control
-    out.bits.control.phase := RtRequestPhase.Executing
-    out.bits.privateData := privateLine
-    out.bits.globalData := globalData(issueSlot).pad(1024)
-    out.bits.auxiliaryData := auxiliaryData(issueSlot).pad(1024)
-    out.bits.selectedFrontierEntry := selectedEntry(privateLine, selected.control)
-    out.bits.rawPayload := globalData(issueSlot).pad(1024)
+    out.bits.stackControl := selected.context.stackControl
+    out.bits match {
+      case compute: RtComputeOperand =>
+        compute.frontierSlotClass := selected.context.frontierSlotClass
+        compute.privateData := privateData(issueSlot)
+        compute.globalData := globalData(issueSlot)
+        // Production never consumes the diagnostic carrier.
+        compute.rawPayload := 0.U
+      case frontier: RtFrontierOperand =>
+        frontier.committedHit := RtPrivateLayout.word(privateLine, 0x3c)(8)
+    }
+    out.bits match {
+      case instance: RtInstanceOperand =>
+        instance.auxiliaryData := auxiliaryData(issueSlot)(255, 0)
+      case _ =>
+    }
+    out.bits.selectedFrontierEntry := selectedEntry(privateLine, selected.context)
     issue.ready := out.ready && indexInRange && selected.valid &&
       selected.ownerRequestIndex === issue.bits.ownerRequestIndex
     when(issue.fire) { identity(issueSlot).valid := false.B }
@@ -487,15 +741,15 @@ class RtOperandFetch(
   primitiveNoAuxiliary.foreach(_ := 0.U)
   frontierNoGlobal.foreach(_ := 0.U)
   frontierNoAuxiliary.foreach(_ := 0.U)
-  connectOperand(RtProducerKind.NodeValue, params.nodeSlots, io.nodeUnitIssue,
+  connectOperand(io.nodeOperand, params.nodeSlots, io.nodeUnitIssue,
     nodeIdentity, nodePrivate, nodeGlobal, nodeNoAuxiliary)
-  connectOperand(RtProducerKind.PrimitiveValue, params.primitiveSlots,
+  connectOperand(io.primitiveOperand, params.primitiveSlots,
     io.primitiveUnitIssue, primitiveIdentity, primitivePrivate, primitiveGlobal,
     primitiveNoAuxiliary)
-  connectOperand(RtProducerKind.InstanceValue, params.instanceSlots,
+  connectOperand(io.instanceOperand, params.instanceSlots,
     io.instanceUnitIssue, instanceIdentity, instancePrivate, instanceGlobal,
     instanceAuxiliary)
-  connectOperand(RtProducerKind.StackValue, params.frontierSlots,
+  connectOperand(io.frontierOperand, params.frontierSlots,
     io.frontierUnitIssue, frontierIdentity, frontierPrivate, frontierNoGlobal,
     frontierNoAuxiliary)
 }

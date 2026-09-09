@@ -21,12 +21,19 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       (BigInt(currentSlot) << 10)
 
   private def initializeContext(context: RtResultRouteContext): Unit = {
-    context.hardwareWarpId.poke(1.U)
-    context.laneId.poke(2.U)
     context.postPopStackControl.poke(0.U)
     context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
-    context.selectedFrontierEntry.poke(0.U)
-    context.hotControlSnapshot.poke(0.U)
+    context match {
+      case node: RtNodeRouteContext =>
+        node.selectedFrontierEntry.poke(0.U)
+        node.committedHit.poke(false.B)
+      case primitive: RtPrimitiveRouteContext => primitive.hotControlSnapshot.poke(0.U)
+      case instance: RtInstanceRouteContext =>
+        instance.triggeringInstanceRef.poke(0.U)
+        instance.cullMask.poke(0.U)
+        instance.committedHit.poke(false.B)
+      case _ =>
+    }
   }
 
   "Node Simple Adapter reuses the popped slot without entering Stack" in {
@@ -58,7 +65,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.result.bits.payload.child(0).childRef.poke("h102".U)
       dut.io.result.bits.payload.child(0).childKind.poke(RtTarget.Primitive)
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h2000".U)
       dut.io.offer.ready.poke(false.B)
       dut.io.result.valid.poke(true.B)
 
@@ -98,7 +104,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.result.bits.payload.boundaryRayTmaxBits.poke(0.U)
       dut.io.result.bits.payload.hitTBits.poke("h40000000".U)
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h2000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -107,7 +112,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.offer.bits.header.boundaryFactsValid.expect(true.B)
       dut.io.offer.bits.boundaryProjection.kind.expect(
         RtBoundaryProjectionKind.TriangleCandidate)
-      dut.io.offer.bits.boundaryProjection.pdsBaseAddress.expect("h2000".U)
       dut.io.offer.bits.compactResult.expect(
         RtCompactResult(RtCompactResult.AnyHitRequiredReason))
     }
@@ -140,7 +144,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
         child.childSlot.poke(0.U)
       }
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h2000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -180,7 +183,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
         child.childSlot.poke(0.U)
       }
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h2000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -222,7 +224,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.result.bits.payload.policyFlags.poke(0.U)
       dut.io.result.bits.payload.boundaryRayTmaxBits.poke(0.U)
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h3000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -235,7 +236,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       assert(((privateData >> (0x3c * 8 + 8)) & 1) == 1)
       dut.io.offer.bits.boundaryProjection.kind.expect(
         RtBoundaryProjectionKind.CommittedTriangle)
-      dut.io.offer.bits.boundaryProjection.pdsBaseAddress.expect("h3000".U)
       dut.io.offer.bits.compactResult.expect(
         RtCompactResult(RtCompactResult.ClosestHitReadyReason))
     }
@@ -264,7 +264,6 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.result.bits.payload.policyFlags.poke(0.U)
       dut.io.result.bits.payload.boundaryRayTmaxBits.poke(0.U)
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h3000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -286,10 +285,9 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       initializeContext(dut.io.result.bits.context)
       dut.io.result.bits.context.postPopStackControl.poke(
         stack(0, currentValid = true, currentSlot = 5).U)
-      dut.io.result.bits.context.hotControlSnapshot.poke((BigInt(1) << 8).U)
+      dut.io.result.bits.context.committedHit.poke(true.B)
       dut.io.result.bits.payload.poke(0.U)
       dut.io.result.bits.faultFacts.poke(0.U)
-      dut.io.pdsAddress.poke("h4000".U)
       dut.io.offer.ready.poke(true.B)
       dut.io.result.valid.poke(true.B)
 
@@ -304,28 +302,14 @@ class RtTransitionAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
   "FRONTIER_CONTROL enters the shared Stack FSM and routes the stored entry" in {
     test(new RtComplexStackUnit(params, ingressDepth = 2)) { dut =>
       dut.io.nodeResult.valid.poke(false.B)
-      dut.io.nodePdsAddress.poke(0.U)
       dut.io.instanceResult.valid.poke(false.B)
-      dut.io.instancePdsAddress.poke(0.U)
       dut.io.frontierOperation.valid.poke(false.B)
       dut.io.frontierOperation.bits.requestControlIndex.poke(4.U)
-      dut.io.frontierOperation.bits.control.hardwareWarpId.poke(1.U)
-      dut.io.frontierOperation.bits.control.laneId.poke(2.U)
-      dut.io.frontierOperation.bits.control.privateSlotAddress.poke("h1000".U)
-      dut.io.frontierOperation.bits.control.phase.poke(RtRequestPhase.Executing)
-      dut.io.frontierOperation.bits.control.target.poke(RtTarget.FrontierControl)
-      dut.io.frontierOperation.bits.control.stackControl.poke(stack(1, top = 2).U)
-      dut.io.frontierOperation.bits.control.frontierSlotClass.foreach(_.poke(RtTarget.Node))
-      dut.io.frontierOperation.bits.privateData.poke(0.U)
-      dut.io.frontierOperation.bits.globalData.poke(0.U)
-      dut.io.frontierOperation.bits.auxiliaryData.poke(0.U)
+      dut.io.frontierOperation.bits.stackControl.poke(stack(1, top = 2).U)
+      dut.io.frontierOperation.bits.committedHit.poke(false.B)
       dut.io.frontierOperation.bits.selectedFrontierEntry.poke("h102".U)
-      dut.io.frontierOperation.bits.diagnosticOverride.poke(false.B)
-      dut.io.frontierOperation.bits.resultKindCandidate.poke(0.U)
-      dut.io.frontierOperation.bits.rawPayload.poke(0.U)
       dut.io.frontierOperation.bits.accessFault.poke(false.B)
       dut.io.frontierOperation.bits.faultClass.poke(0.U)
-      dut.io.frontierPdsAddress.poke("h3000".U)
       dut.io.offer.ready.poke(false.B)
 
       dut.io.frontierOperation.valid.poke(true.B)

@@ -29,7 +29,6 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     val placementValid = Input(Vec(params.warpCount, Bool()))
     val privateRegionBase = Input(Vec(params.warpCount, UInt(32.W)))
     val privateRegionLimit = Input(Vec(params.warpCount, UInt(32.W)))
-    val ownersQuiescent = Input(Vec(params.warpCount, Bool()))
     val freeMask = Input(UInt(params.requestEntryCount.W))
 
     val controlReadIndex = Output(UInt(params.widths.requestIndexBits.W))
@@ -42,6 +41,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
+    val traverseIssueEligible = Output(UInt(params.warpCount.W))
+    val releaseIssueEligible = Output(UInt(params.warpCount.W))
   })
 
   private val Seq(idle, collect, allocate, publish, resumeValidate, resumePublish,
@@ -56,6 +57,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   private val receivedPrivateBeats = RegInit(0.U(params.issueBeatCount.W))
   private val remainingMask = RegInit(0.U(params.laneCount.W))
   private val assignedIndex = Reg(Vec(params.laneCount, UInt(params.widths.requestIndexBits.W)))
+  private val resumeReadPrepared = RegInit(false.B)
+  private val resumeReadIndex = RegInit(0.U(params.widths.requestIndexBits.W))
   private val residents = RegInit(VecInit(Seq.fill(params.warpCount)(
     0.U.asTypeOf(new RtResidentWarpRecord(params))
   )))
@@ -91,15 +94,13 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   when(io.protocolFault.fire) { faultValid := false.B }
   when(io.releaseCompletion.fire) {
     releaseValid := false.B
-    residents(io.releaseCompletion.bits.hardwareWarpId) := zeroResident
   }
   when(io.traverseWriteback.fire) {
     val warp = io.traverseWriteback.bits.hardwareWarpId
     writebackValid := false.B
     residents(warp).currentTraverseValid := false.B
     residents(warp).completedMask := 0.U
-    when(residents(warp).terminalMask === residents(warp).originalBoundMask &&
-      residents(warp).liveRequestMask === 0.U && io.ownersQuiescent(warp)) {
+    when(residents(warp).liveRequestMask === 0.U) {
       residents(warp).state := RtResidentState.TerminalResident
     }
   }
@@ -112,9 +113,31 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   private val newTraverse = io.issueHeader.bits.operation === RtHardOp.Traverse &&
     inputWarp.state === RtResidentState.Unbound
   private val enoughFree = PopCount(io.freeMask) >= PopCount(io.issueHeader.bits.activeLaneMask)
-  private val outputAvailable = !writebackValid && !releaseValid && !faultValid
+  private val wholeWarpFits = PopCount(io.freeMask) >= params.laneCount.U
 
-  io.issueHeader.ready := state === idle && outputAvailable &&
+  // The shader pipeline must not reserve scoreboard/adapter state for a fresh
+  // traversal that cannot be admitted.  In particular, a reduced-capacity
+  // profile may have a paused resident warp whose resume is the only operation
+  // capable of freeing request entries.  Keep fresh admission out of the
+  // pipeline until a complete wavefront fits, while allowing that resident
+  // resume (or a terminal release) to bypass it.
+  io.traverseIssueEligible := VecInit((0 until params.warpCount).map { warp =>
+    val record = residents(warp)
+    val fresh = record.state === RtResidentState.Unbound &&
+      io.placementValid(warp) && wholeWarpFits
+    val resume = record.state === RtResidentState.Active &&
+      !record.currentTraverseValid && record.liveRequestMask.orR
+    state === idle && !faultValid && io.fenceReady(warp) && (fresh || resume)
+  }).asUInt
+  io.releaseIssueEligible := VecInit((0 until params.warpCount).map { warp =>
+    val record = residents(warp)
+    state === idle && !faultValid && !releaseValid &&
+      record.state === RtResidentState.TerminalResident &&
+      !record.currentTraverseValid
+  }).asUInt
+
+  io.issueHeader.ready := state === idle && !faultValid &&
+    (io.issueHeader.bits.operation =/= RtHardOp.Release || !releaseValid) &&
     (io.issueHeader.bits.operation === RtHardOp.Release || inputFenceReady) &&
     (!newTraverse || enoughFree)
   io.issueLaneBeat.ready := state === collect && !faultValid
@@ -134,9 +157,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
         (io.issueHeader.bits.activeLaneMask & ~inputWarp.originalBoundMask) === 0.U &&
         (io.issueHeader.bits.activeLaneMask & ~inputWarp.liveRequestMask) === 0.U)
     val releaseLifecycleOkay = inputWarp.state === RtResidentState.TerminalResident &&
-      !inputWarp.currentTraverseValid && inputWarp.liveRequestMask === 0.U &&
-      io.issueHeader.bits.activeLaneMask === inputWarp.originalBoundMask &&
-      Mux(inputWarpInRange, io.ownersQuiescent(io.issueHeader.bits.hardwareWarpId), false.B)
+      !inputWarp.currentTraverseValid &&
+      io.issueHeader.bits.activeLaneMask === inputWarp.originalBoundMask
     val lifecycleOkay = Mux(
       io.issueHeader.bits.operation === RtHardOp.Traverse,
       traverseLifecycleOkay,
@@ -236,8 +258,18 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   private val freeIndex = PriorityEncoder(io.freeMask)
   private val safeHeaderWarp = Mux(header.hardwareWarpId < params.warpCount.U,
     header.hardwareWarpId, 0.U)
-  io.controlReadIndex := Mux(state === resumeValidate || state === resumePublish,
-    residents(safeHeaderWarp).laneRequestIndex(activeLane), 0.U)
+  // Resolve lane -> owner separately from the wide Control read/validation.
+  // The bound lane mapping is immutable during this admission window. Keep
+  // the same owner throughout a backpressured resume publication.
+  io.controlReadIndex := resumeReadIndex
+  when(state === resumeValidate || state === resumePublish) {
+    when(!resumeReadPrepared) {
+      resumeReadIndex := residents(safeHeaderWarp).laneRequestIndex(activeLane)
+      resumeReadPrepared := true.B
+    }
+  }.otherwise {
+    resumeReadPrepared := false.B
+  }
   io.controlWrite.valid := false.B
   io.controlWrite.bits := 0.U.asTypeOf(io.controlWrite.bits)
 
@@ -315,8 +347,9 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
       io.controlRead.phase === RtRequestPhase.PausedForSoftware &&
       pdsAddress(activeLane) === residents(header.hardwareWarpId).softwarePdsAddress(activeLane)
 
-  when(state === resumeValidate) {
+  when(state === resumeValidate && resumeReadPrepared) {
     assert(remainingMask.orR)
+    resumeReadPrepared := false.B
     when(!resumeControlMatches) {
       fault("h05".U, header.hardwareWarpId, header.issuePc, header.activeLaneMask)
       state := idle
@@ -334,14 +367,15 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     }
   }
 
-  when(state === resumePublish) {
+  when(state === resumePublish && resumeReadPrepared) {
     assert(remainingMask.orR)
     io.resumeRequest.valid := true.B
     io.resumeRequest.bits.requestControlIndex :=
-      residents(header.hardwareWarpId).laneRequestIndex(activeLane)
+      resumeReadIndex
     io.resumeRequest.bits.pdsAddress := pdsAddress(activeLane)
     io.resumeRequest.bits.control := io.controlRead
     when(io.resumeRequest.fire) {
+      resumeReadPrepared := false.B
       remainingMask := remainingMask.bitSet(activeLane, false.B)
       when(PopCount(remainingMask) === 1.U) {
         state := idle
@@ -357,8 +391,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   when(state === releaseValidate) {
     val record = residents(header.hardwareWarpId)
     when(releasePdsMatches && record.state === RtResidentState.TerminalResident &&
-      record.liveRequestMask === 0.U && !record.currentTraverseValid &&
-      io.ownersQuiescent(header.hardwareWarpId)) {
+      !record.currentTraverseValid && header.activeLaneMask === record.originalBoundMask) {
+      residents(header.hardwareWarpId) := zeroResident
       releaseValid := true.B
       releaseBits.hardwareWarpId := header.hardwareWarpId
       releaseBits.issuePc := header.issuePc
@@ -421,6 +455,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
       assert((record.terminalMask & ~record.originalBoundMask) === 0.U)
       assert((record.completedMask & ~record.currentIssueMask) === 0.U)
       assert((record.liveRequestMask & record.terminalMask) === 0.U)
+      assert((record.liveRequestMask | record.terminalMask) === record.originalBoundMask)
+      assert(record.terminalMask === (record.originalBoundMask & ~record.liveRequestMask))
     }
     when(record.state === RtResidentState.TerminalResident) {
       assert(record.terminalMask === record.originalBoundMask)

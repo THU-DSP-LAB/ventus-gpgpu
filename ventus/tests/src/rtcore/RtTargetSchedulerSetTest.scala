@@ -18,7 +18,9 @@ class RtTargetSchedulerSetTest extends AnyFreeSpec with ChiselScalatestTester {
   "all four targets can propose independent owner transfers in one cycle" in {
     test(new RtTargetSchedulerSet(params)) { dut =>
       for (target <- 0 until 4) {
-        dut.io.readyMask(target).poke((BigInt(1) << target).U)
+        for (bank <- 0 until core.bankCount)
+          dut.io.bankReadyMask(target)(bank).poke(0.U)
+        dut.io.bankReadyMask(target)(target).poke(1.U)
         dut.io.requestControl(target).hardwareWarpId.poke(0.U)
         dut.io.requestControl(target).laneId.poke(target.U)
         dut.io.requestControl(target).privateSlotAddress.poke((0x1000 + target * 0x80).U)
@@ -44,6 +46,8 @@ class RtTargetSchedulerSetTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.instanceFaultResult.ready.poke(false.B)
       dut.io.frontierFaultResult.ready.poke(false.B)
 
+      dut.io.stateWrite.foreach(_.valid.expect(false.B))
+      dut.clock.step(2)
       for (target <- 0 until 4) {
         dut.io.requestReadIndex(target).expect(target.U)
         dut.io.stateWrite(target).valid.expect(true.B)

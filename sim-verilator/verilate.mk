@@ -5,6 +5,7 @@ endif
 export MAKEFLAGS += +r
 
 RELEASE ?= 0
+VLIB_TRACE ?= 0
 PREFIX ?= $(CURDIR)/install
 
 export RTL_GVM_ENABLED = false
@@ -35,6 +36,7 @@ export VERILATOR_ROOT
 VLIB_VERILATOR = $(VERILATOR_ROOT)/bin/verilator
 VLIB_VERILATOR_COVERAGE = $(VERILATOR_ROOT)/bin/verilator_coverage
 endif
+VLIB_VERILATOR_SHARE = $(shell $(VLIB_VERILATOR) -getenv VERILATOR_ROOT)
 
 CCACHE = $(shell which ccache)
 ifeq ($(CCACHE),)
@@ -78,6 +80,15 @@ VLIB_TARGET_NAME = VentusRTL
 VLIB_TARGET_PATH = $(VLIB_DIR_BUILDOBJ)
 VLIB_TARGET = $(VLIB_TARGET_PATH)/lib$(VLIB_TARGET_NAME).so
 
+# The simulator wrapper always owns a VerilatedFstC pointer so its public ABI
+# remains the same between trace and no-trace builds.  With --trace-fst,
+# Verilator supplies this runtime object itself; without trace generation we
+# compile just the small generic FST runtime, not the DUT's trace-only shards.
+ifeq ($(VLIB_TRACE),0)
+VLIB_FST_RUNTIME_SRC = $(VLIB_VERILATOR_SHARE)/include/verilated_fst_c.cpp
+VLIB_FST_RUNTIME_OBJ = $(VLIB_DIR_BUILDOBJ)/verilated_fst_runtime.o
+endif
+
 # API in these objects will be exported to shared library
 VLIB_OBJ_EXPORT = $(VLIB_SRC_CXX_EXPORT:%.cpp=$(VLIB_DIR_BUILDOBJ)/%.o)
 
@@ -110,8 +121,12 @@ VLIB_VERILATOR_FLAGS += -DPRINTF_COND=1
 VLIB_VERILATOR_FLAGS += -DRANDOMIZE
 VLIB_VERILATOR_FLAGS += -DRANDOMIZE_MEM_INIT
 VLIB_VERILATOR_FLAGS += -DRANDOMIZE_REG_INIT
-# Make waveforms
+# Compile waveform support only for an explicit debug build.  The complete
+# two-SM model produces a large amount of trace-only C++, so direct workload
+# runs keep it disabled unless a failure actually needs a waveform.
+ifeq ($(VLIB_TRACE),1)
 VLIB_VERILATOR_FLAGS += --trace-fst
+endif
 # Check SystemVerilog assertions
 VLIB_VERILATOR_FLAGS += --assert
 # Generate coverage analysis
@@ -177,10 +192,17 @@ $(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_CXX) $(VLIB_PMU_SNAPSHOT_INC)
 	@mkdir -p $(VLIB_DIR_BUILDOBJ)
 	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
 
-$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT)
+$(VLIB_FST_RUNTIME_OBJ): $(VLIB_FST_RUNTIME_SRC)
+	$(CXX) $(VLIB_CXXFLAGS) \
+	  -I$(VLIB_VERILATOR_SHARE)/include \
+	  -I$(VLIB_VERILATOR_SHARE)/include/vltstd \
+	  -c -o $@ $<
+
+$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT) $(VLIB_FST_RUNTIME_OBJ)
 	$(CXX) $(VLIB_CXXFLAGS) $(VLIB_LDFLAGS) -shared -o $@ \
 	  $(VLIB_OBJ_EXPORT) \
 	  $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a \
+	  $(VLIB_FST_RUNTIME_OBJ) \
 	  -lspdlog -lfmt -pthread -lpthread -lz -latomic $(VLIB_LDLIBS)
 	ln -sf $(abspath $(VLIB_TARGET)) $(VLIB_DIR_BUILD)/lib$(VLIB_TARGET_NAME).so
 

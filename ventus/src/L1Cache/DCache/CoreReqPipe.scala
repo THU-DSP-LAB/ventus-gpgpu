@@ -44,6 +44,11 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     val reqSource      = Input(Bool()) // 1- from RTAB 0 - from io
     // dirty replace 期间暂停 coreReqPipe，避免 victim line write-hit 干扰写回数据
     val blockCoreReq   = Input(Bool())
+    // A dirty replacement reads the complete victim line through the same
+    // single read port used by core hits.  blockCoreReq holds the request, but
+    // the explicit ownership signal is also needed to suppress the core SRAM
+    // request and its stalled-read snapshot.
+    val replaceRead_valid = Input(Bool())
     // memRspPipe 正在对 dA 写回(refill)时的 blockAddr，用于规避与 st0 同拍访问同一 cacheline
     val refillWrite_valid = Input(Bool())
     val refillWrite_blockAddr = Input(UInt(bABits.W))
@@ -67,6 +72,10 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     val Probe_tA_ready = Input(Bool())
     val Req_st0_RTAB   = Valid(new RTABReq())
     val flushDirty_tA  = Output(Bool())
+    // lud-001 v6 Path A (改动 3a): flush PutPart 真出站 fire + 清 way_dirty/dirtyMask 的 identity(与 a_addr 同源)
+    val flushPutFire    = Some(Output(Bool()))
+    val flushClrSetIdx  = Some(Output(UInt(dcache_SetIdxBits.W)))
+    val flushClrWayMask = Some(Output(UInt(dcache_NWays.W)))
 
     val st0_ready      = Output(Bool())
     val st0_valid      = Output(Bool())
@@ -92,6 +101,10 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     val read_Req_dA         = ValidIO(Vec(BlockWords,new SRAMBundleA(NSets*NWays)))
     val CacheHit_st1        = Output(Bool())
     val Req_st1_RTAB        = ValidIO(new RTABReq())
+    // Reserve the final RTAB slot for any resident st1 request. Its replay
+    // classification can change across a fill-release edge, after admission
+    // has already allowed an st0 hit to consume that slot.
+    val Req_st1_RTAB_reserve = Output(Bool())
     val CheckReq_WSHR       = Output(new WSHRreq)
     // {S}MSHRmissReq.instrId width = max(WIdBits, log2Up(NMshrEntry)) to allow
     // NMshrEntry > num_warp; see bugs/bfs4096-003/phase_4_report.md.
@@ -198,12 +211,26 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   val FlushInvstateReg = RegInit(idle)
   val FlushInvstateReg_next = WireInit(FlushInvstateReg)
   val fluInvReq_st0 = io.CoreReq.valid && (CoreReqControl_st0.isFlush || CoreReqControl_st0.isInvalidate)
-  val fluInvStartOk_st0 = fluInvReq_st0 && io.MSHREmpty && io.SMSHREmpty && io.fillPipeDrained//bfs4096-008 §9: invalidate 启动须 cached-read fill pipe 已 drain (覆盖 MSHREmpty 漏的 W1/st1 窗口)
+  // A dirty flush and an older st1 hit otherwise select different rows on the
+  // single dA read port while only the older request generates a core response.
+  val st1DataReadInUse =
+    CoreReq_pipeReg_st0_st1.deq.valid &&
+      io.tA_Hit_st1.hit &&
+      (CoreReq_pipeReg_st0_st1.deq.bits.Ctrl.isRead ||
+        (CoreReq_pipeReg_st0_st1.deq.bits.Ctrl.isUncached && io.tA_Hit_st1.isDirty))
+  val flushStartResourcesReady_st0 =
+    io.MSHREmpty && io.SMSHREmpty && io.fillPipeDrained &&
+      !st1DataReadInUse && !io.replaceRead_valid
+  val fluInvStartOk_st0 = fluInvReq_st0 && flushStartResourcesReady_st0//bfs4096-008 §9: invalidate 启动须 cached-read fill pipe 已 drain (覆盖 MSHREmpty 漏的 W1/st1 窗口)
   val flushDirtyReq_st0 = fluInvStartOk_st0 && io.hasDirty && (FlushInvstateReg === idle)
   io.flushDirty_tA := flushDirtyReq_st0
   val FluInv_st1 = CoreReq_pipeReg_st0_st1.deq.bits.Ctrl.isFlush || CoreReq_pipeReg_st0_st1.deq.bits.Ctrl.isInvalidate
   val FluInvReq_st1_valid = CoreReq_pipeReg_st0_st1.deq.valid && FluInv_st1
   val FluInvIsPut_st1 = CoreReq_pipeReg_st0_st1.deq.valid && (FlushInvstateReg === idle) && FluInv_st1
+  // lud-001 v6 Path A (改动 1): flush PutPart 真出站 fire (MissReq_Mem.fire && FluInvMemReq_valid && FluInvIsPut_st1)。
+  //   = 清 way_dirty/dirtyMask 的唯一 gate(改动 3d/3e, 经 io 传 L1TagAccess) + 挡同拍 duplicate enq(下方 st0_valid)。
+  //   FluInvMemReq_valid 是 Wire(L153 声明, L553 赋值), Chisel 前向引用合法。
+  val flushPutFire = io.MissReq_Mem.fire && FluInvMemReq_valid && FluInvIsPut_st1
   val FluInvIsFluL2_st1 =  CoreReq_pipeReg_st0_st1.deq.valid && (FlushInvstateReg === flushing) && FluInv_st1
   val FluInvL2MemReqIssuedReg = RegInit(false.B)
   val FluInvRspPendingReg = RegInit(false.B)
@@ -233,12 +260,14 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
       st0_ready := CoreReq_pipeReg_st0_st1.enq.ready && io.MSHREmpty && io.SMSHREmpty
     }.elsewhen(CoreReqControl_st0.isFlush || CoreReqControl_st0.isInvalidate){
         when(FlushInvstateReg === idle){
-          when(!io.MSHREmpty || !io.SMSHREmpty || !io.fillPipeDrained){//bfs4096-008 §9: fill pipe 未 drain 时 invalidate 停 st0 (仅 idle 态 gate, FSM 离 idle 后不再 gate=死锁免疫)
+          when(!flushStartResourcesReady_st0){//bfs4096-008 §9: fill pipe 未 drain 时 invalidate 停 st0 (仅 idle 态 gate, FSM 离 idle 后不再 gate=死锁免疫)
             st0_valid := false.B
             st0_ready := false.B
           }.elsewhen(io.hasDirty){
             //write back dirty cacheline
-            st0_valid  := io.CoreReq.valid
+            // lud-001 v6 Path A (改动 1): && !flushPutFire 挡 flush PutPart fire 同拍 duplicate enq token
+            //   (CoreReq_pipeReg_st0_st1 是 pipe=true Queue, fire 拍同时 deq.fire+enq.fire 复制 pre-clear cursor → batch-loss 之源)
+            st0_valid  := io.CoreReq.valid && !flushPutFire
             st0_ready := false.B
           }.otherwise{
             st0_valid := io.CoreReq.valid
@@ -407,6 +436,44 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   val readMissFillWait_st1 = CoreReq_pipeReg_st0_st1.deq.valid && ReadMiss_st1 &&
     ( mshrReleasingSameBlock_st1 ||
       (straddledRelease_st1 && (straddleBlockAddr_st1 === BlockAddr_st1)) )
+  // The fill intent is deliberately independent of st1_ready.  A store may
+  // have probed the old tag one cycle before the refill reaches MemRspPipe;
+  // if it is allowed to retire as a write-through on the refill commit cycle,
+  // DRAM receives the new bytes but the stale refill remains resident in L1.
+  val refillIntentSameBlock_st1 =
+    io.refillWrite_valid &&
+      (io.refillWrite_blockAddr === BlockAddr_st1) &&
+      (if(MMU_ENABLED) (io.refillWrite_asid.get === CoreReq_pipeReg_st0_st1.deq.bits.Req.asid.get) else true.B)
+  val writeRefillHazard_st1 =
+    CoreReq_pipeReg_st0_st1.deq.valid && WriteMiss_st1 && refillIntentSameBlock_st1
+  // Every data bank has one write port.  A refill writes the complete cache
+  // line, so it conflicts with every cached core write hit regardless of the
+  // target row or word.  DataCachev2 gives the refill priority at the SRAM
+  // input; the core request must therefore remain resident instead of firing
+  // a successful response for a store whose data was not written.
+  val writeHitRefillPortConflict_st1 =
+    CoreReq_pipeReg_st0_st1.deq.valid && WriteHit_st1 && io.refillWrite_valid
+  // btree-003 fix: 写侧对称 ReadMissFillWait —— write-miss 撞同 block fill-release 窗口的 straddle latch。
+  //   独立 latch (不复用 read-side straddledRelease_st1，语义/生命周期清晰; codex_fix_design_v3 §4 命名建议)。
+  //   intent/release 当拍只阻塞 st1，不直接改变 RTAB/core-response 仲裁；下一拍由本 latch 分类重放。
+  //   这样 fill 可以先独立提交，避免 Req_st1_RTAB.valid 反向改变 memRsp_coreRsp.ready。
+  //   clear (!deq.valid||deq.fire) 优先 → 排除 st1 空时 stale deq.bits 误触发(同 read 侧 L417)。
+  val straddledReleaseW_st1  = RegInit(false.B)
+  val straddleBlockAddrW_st1 = Reg(UInt(bABits.W))
+  when(!CoreReq_pipeReg_st0_st1.deq.valid || CoreReq_pipeReg_st0_st1.deq.fire){
+    straddledReleaseW_st1 := false.B
+  }.elsewhen(WriteMiss_st1 &&
+             (refillIntentSameBlock_st1 ||
+              mshrReleasingSameBlock_st1 ||
+              (io.fillCommit_valid && (io.fillCommit_blockAddr === BlockAddr_st1)))){
+    straddledReleaseW_st1  := true.B
+    straddleBlockAddrW_st1 := BlockAddr_st1
+  }
+  // writeMissFillWait_st1 只读上一拍锁存的 hazard。intent/release 当拍由下方 st1_ready override
+  // 冻结请求，禁止同拍 RTAB 分类参与 memRsp ready/valid；下一拍再进入 RTAB，且 commit-seen
+  // 已经随真实提交锁存。fillCommit_valid 也不直接进入本 predicate，保持组合路径无环。
+  val writeMissFillWait_st1 = CoreReq_pipeReg_st0_st1.deq.valid && WriteMiss_st1 &&
+    straddledReleaseW_st1 && (straddleBlockAddrW_st1 === BlockAddr_st1)
   // bfs4096-009 fix: commit-seen —— 当前 st1 req 驻留期间见过本 block 真实 fill commit。clear 同上优先。
   // 随 RTABReq.fillAlreadyCommitted 带入(同拍 commit 用组合 OR 补)，覆盖 commit 与 enq 同拍 / commit 在 enq 前两种 edge。
   val fillCommitSeen_st1 = RegInit(false.B)
@@ -457,12 +524,37 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     // 与 fillConflictSt1(要求 ReadHit)天然互斥; 抑制第二条 memReq(L364 !Req_st1_RTAB.valid)+ MSHR alloc(L533 !Req_RTAB_st1_valid)。
     Req_RTAB_st1_valid := CoreReq_pipeReg_st0_st1.deq.valid
     ReplayType := ReadMissFillWait
+  }.elsewhen(writeMissFillWait_st1){
+    // btree-003 fix: write-miss 撞同 block fill-release 窗口 (MSHR 释放/fill commit、tag 未 re-probe hit)
+    //   → 挂 RTAB 等 fill commit, replay re-probe 转 write-HIT 写 L1; 不发 write-through no-allocate
+    //   (否则 stale fill 占 L1 way → read-back 命中 stale 0)。写侧对称 ReadMissFillWait(bfs4096-009)。
+    // 互斥/优先级 (放链末最低优先): WriteMiss 撞 fill-release 窗口时 MshrStatus 已非 Secondary*
+    //   → writeMissHitMSHR(453) 不 fire (它要求 Secondary*); WSHR.Hit / SMSHR.hitblock 若同拍成立, 它们
+    //   (更高优先) 先 park (亦不逃逸), 本条仅在它们全落空 + fill-release 窗 fire → 不重不漏。
+    //   与 fillConflictSt1(要求 ReadHit)/readMissFillWait(ReadMiss) 天然互斥 (本条 WriteMiss)。
+    // 抑制第二条 memReq (L392 !Req_st1_RTAB.valid); write-miss 本不 alloc MSHR (L632 ReadMiss only)。
+    Req_RTAB_st1_valid := CoreReq_pipeReg_st0_st1.deq.valid
+    ReplayType := WriteMissFillWait
   }
+  // A replay classification is not stable while a request is parked in st1.
+  // In particular, an MSHR release can turn a read miss into
+  // ReadMissFillWait one cycle after an external st0 hit was admitted. Reserve
+  // the slot from st1 residency itself so that transition cannot close the
+  // st1 <-> RTAB circular wait.
+  io.Req_st1_RTAB_reserve := CoreReq_pipeReg_st0_st1.deq.valid
   // bfs4096-006 fix: gate 掉 dA read 避免被 bypass 污染。replay 出来后 tag 已 update，
   // 同 way 的 tag 已经是 fill 后新 tag (例: visited 0x90002)，原 hit-read 的 tag (cost 0x90034) 不再 match → miss
   // → 走 MSHR 重新 fetch cost cacheline，落到 LRU 选的另一 way (visited 此时是 MRU 不会被选中)。
   val realReadHit_st1 = ReadHit_st1 && !fillConflictSt1
-  io.read_Req_dA.valid := realReadHit_st1 || UCReqHitDirty || flushDirtyReq_st0
+  val coreDataReadReq_st1 = realReadHit_st1 || UCReqHitDirty
+  val replaceReadPortConflict_st1 =
+    CoreReq_pipeReg_st0_st1.deq.valid && coreDataReadReq_st1 && io.replaceRead_valid
+  io.read_Req_dA.valid :=
+    (coreDataReadReq_st1 && !io.replaceRead_valid) || flushDirtyReq_st0
+  assert(!(flushDirtyReq_st0 && st1DataReadInUse),
+    "dirty flush must not steal the dA read port from an older st1 request")
+  assert(!(io.read_Req_dA.valid && io.replaceRead_valid),
+    "core/flush read must not issue while dirty replacement owns the dA read port")
 
   //missReq 2 mem, request type and data generator
   OpcodeGen.io.coreReqCtrl := Control_st1
@@ -507,6 +599,8 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   FluInvMemReq_st1.a_opcode := Mux(FluInvIsPut_st1,TLAOp_PutPart,TLAOp_Flush)
   FluInvMemReq_st1.a_param := Mux(FluInvIsPut_st1, 0.U, Mux(CoreReq_pipeReg_st0_st1.deq.bits.Ctrl.isFlush, TLAParam_Flush, TLAParam_Inv))
   val dirtySetIdx_st1 = RegNext(io.tA_dirtySetIdx_st0)
+  // lud-001 v6 Path A (改动 2): live flush way, 与 dirtySetIdx_st1 对称; A3 way identity + flushClrWayMask Mux 依赖
+  val dirtyWayMask_st1 = RegNext(io.tA_dirtyWayMask_st0)
   // === backprop1024-001 fix: FluInvMemReq identity snapshot ===
   // flush sweep 期间 io.dA_data / io.tA_dirtyTag_st1 / dirtySetIdx_st1 是 live 信号，
   // 当 memReq_Q 反压、FluInvMemReq 不能 fire 时，下一个 sub-flush 的迭代会让这些
@@ -518,11 +612,16 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   val fluInvSnapAddr = Reg(UInt(WordLength.W))
   // bfs4096-001 partial-write clobber fix: snapshot dirty byte-mask alongside addr/data
   val fluInvSnapMask = Reg(UInt((BlockWords * BytesOfWord).W))
+  // lud-001 v6 Path A (改动 2): snapshot 扩存 setIdx/wayMask, 与 a_addr 同捕获拍锁存 → clear identity 同源
+  val fluInvSnapSetIdx  = Reg(UInt(dcache_SetIdxBits.W))
+  val fluInvSnapWayMask = Reg(UInt(dcache_NWays.W))
   val fluInvSnapValid = RegInit(false.B)
   when(FluInvMemReq_valid && FluInvIsPut_st1 && !fluInvSnapValid){
     fluInvSnapData := io.dA_data
     fluInvSnapAddr := fluInvLiveAddr
     fluInvSnapMask := io.tA_dirtyMask_st1
+    fluInvSnapSetIdx  := dirtySetIdx_st1   // lud-001 v6 Path A (改动 2): 与 addr/data/mask 同拍捕获 → identity 同源
+    fluInvSnapWayMask := dirtyWayMask_st1
     fluInvSnapValid := true.B
   }
   when(io.MissReq_Mem.fire && FluInvMemReq_valid){
@@ -540,6 +639,32 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     (FluInvIsPut_st1 || (FluInvIsFluL2_st1 && !FluInvL2MemReqIssuedReg)) &&
       CoreReq_pipeReg_st0_st1.deq.valid
   FluInvMemReq_st1.spike_info.foreach(_ := DontCare )
+  // lud-001 v6 Path A (改动 2): 清 way_dirty/dirtyMask 的 identity 连出 L1TagAccess (snap/live Mux 同 fluInvSnapValid 选, 与 a_addr 同源)
+  io.flushClrSetIdx.get  := Mux(fluInvSnapValid, fluInvSnapSetIdx,  dirtySetIdx_st1)
+  io.flushClrWayMask.get := Mux(fluInvSnapValid, fluInvSnapWayMask, dirtyWayMask_st1)
+  io.flushPutFire.get    := flushPutFire
+  // lud-001 v6 Path A (改动 4) assert/monitor (CoreReqPipe 侧):
+  // A4: flush PutPart fire 时 a_mask 必非零 (抓 all-zero mask PutPartial)
+  assert(!flushPutFire || FluInvMemReq_st1.a_mask.asUInt =/= 0.U,
+         "lud-001: flush PutPart fired with all-zero a_mask")
+  // A2/A2-snap: 清的 set === live dirtySetIdx (非 snapshot 路径) / snapshot 锁的 set (与 a_addr 同捕获)
+  assert(!flushPutFire || fluInvSnapValid || io.flushClrSetIdx.get === dirtySetIdx_st1,
+         "lud-001: flush clear setIdx != live dirtySetIdx (non-snapshot path)")
+  assert(!(flushPutFire && fluInvSnapValid) || io.flushClrSetIdx.get === fluInvSnapSetIdx,
+         "lud-001: flush clear setIdx != snapshot setIdx")
+  // A3/A3-snap: 清的 way === live dirtyWayMask / snapshot 锁的 way (codex (e) 点名 v5 漏 way)
+  assert(!flushPutFire || fluInvSnapValid || io.flushClrWayMask.get === dirtyWayMask_st1,
+         "lud-001: flush clear wayMask != live dirtyWayMask (non-snapshot path)")
+  assert(!(flushPutFire && fluInvSnapValid) || io.flushClrWayMask.get === fluInvSnapWayMask,
+         "lud-001: flush clear wayMask != snapshot wayMask")
+  // M1: 同 (set,way) 连续两拍 flushPutFire (duplicate token 回归探测; v5 Path A 无 retry 应为 0)
+  val flushFirePrevSet = RegNext(Mux(flushPutFire, io.flushClrSetIdx.get, ~(0.U(dcache_SetIdxBits.W))))
+  val flushFirePrevWay = RegNext(Mux(flushPutFire, io.flushClrWayMask.get, 0.U(dcache_NWays.W)))
+  val dupFireCount = RegInit(0.U(32.W))
+  when(flushPutFire && (io.flushClrSetIdx.get === flushFirePrevSet) && (io.flushClrWayMask.get === flushFirePrevWay)){
+    dupFireCount := dupFireCount + 1.U
+  }
+  dontTouch(dupFireCount)
   // evictMemReq_st1: uncached 请求如果命中 dirty cacheline，需要先把当前 cacheline 写回，
   // 再通过 RTAB / replay 机制重放原始 uncached 请求。
   // uncache hit dirty cacheline evict request
@@ -601,7 +726,7 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
       when(io.tA_Hit_st1.hit) {
           // 命中路径不应被 MSHR miss 分配 ready 阻塞。
           // 当前 io.Mshr_st1_ready 由 MSHR.missReq.ready 驱动，只反映 miss 分配能力，不代表 hit 处理能力。
-          when(CoreRsp_pipeReg_st1_st2.enq.ready) { //todo check ready condition
+          when(CoreRsp_pipeReg_st1_st2.enq.ready && !writeHitRefillPortConflict_st1) { //todo check ready condition
             when(UCReqHitDirty){ // uncached read hit dirty will write back to mem and rsp to core
               st1_ready := !io.memRsp_coreRsp.valid && io.MissReq_Mem.ready && (evictstateReg === evictrsp)
             }.otherwise{
@@ -657,7 +782,11 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   when(io.blockCoreReq){
     st1_ready := false.B
   }
-  when(CoreReq_pipeReg_st0_st1.deq.valid && mshrReleasingSameBlock_st1){
+  when(replaceReadPortConflict_st1){
+    st1_ready := false.B
+  }
+  when(CoreReq_pipeReg_st0_st1.deq.valid &&
+       (mshrReleasingSameBlock_st1 || writeRefillHazard_st1)){
     st1_ready := false.B
   }
   io.perfReqFire := CoreReq_pipeReg_st0_st1.deq.fire
@@ -713,7 +842,13 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   val st1ReadHitSnapshot = Reg(Vec(dcache_BlockWords, UInt(WordLength.W)))
   val st1ReadHitSnapshotValid = RegInit(false.B)
   val st1ReadHitSnapshotPending = RegInit(false.B)
-  val readHitStall_st1 = CoreReq_pipeReg_st0_st1.deq.valid && ReadHit_st1 && !st1_ready
+  // Only arm the one-cycle SRAM response snapshot after a core read request
+  // actually owned the port.  Previously a held hit armed this on a dirty
+  // replacement cycle and captured the victim line selected by DCachev2's
+  // higher-priority read mux.
+  val coreReadIssued_st1 = io.read_Req_dA.valid && ReadHit_st1 && !flushDirtyReq_st0
+  val readHitStall_st1 =
+    CoreReq_pipeReg_st0_st1.deq.valid && coreReadIssued_st1 && !st1_ready
   val readHitFire_st1 = CoreReq_pipeReg_st0_st1.deq.fire && ReadHit_st1
   when(readHitStall_st1 && !st1ReadHitSnapshotValid && !st1ReadHitSnapshotPending){
     st1ReadHitSnapshotPending := true.B

@@ -13,25 +13,29 @@ case class RtTargetSchedulerSetParams(
   primitiveSlots: Int = 16,
   instanceSlots: Int = 8,
   frontierSlots: Int = 4
-)
+) {
+  // Shared by slot reservation and the atomically accepted initial read.
+  val privateRequiredMasks: Seq[Int] = Seq(0x7, 0xf, 0xf, 0x3)
+}
 
 /** The four target schedulers remain independent up to the banked store ports. */
 class RtTargetSchedulerSet(params: RtTargetSchedulerSetParams) extends Module {
   private val core = params.core
   private val pathParams = Seq(
-    RtTargetIssuePathParams(core.requestEntryCount, params.nodeSlots,
-      RtTarget.NodeValue, popFrontierOnIssue = true, 0x7, 0xf, core.widths),
-    RtTargetIssuePathParams(core.requestEntryCount, params.primitiveSlots,
-      RtTarget.PrimitiveValue, popFrontierOnIssue = true, 0xf, 0x3, core.widths),
-    RtTargetIssuePathParams(core.requestEntryCount, params.instanceSlots,
-      RtTarget.InstanceValue, popFrontierOnIssue = true, 0xf, 0xf, core.widths),
-    RtTargetIssuePathParams(core.requestEntryCount, params.frontierSlots,
-      RtTarget.FrontierControlValue, popFrontierOnIssue = false, 0x3, 0x0, core.widths)
+    RtTargetIssuePathParams(core.requestEntryCount, core.bankCount, params.nodeSlots,
+      RtTarget.NodeValue, popFrontierOnIssue = true, params.privateRequiredMasks(0), 0xf, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, core.bankCount, params.primitiveSlots,
+      RtTarget.PrimitiveValue, popFrontierOnIssue = true, params.privateRequiredMasks(1), 0x3, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, core.bankCount, params.instanceSlots,
+      RtTarget.InstanceValue, popFrontierOnIssue = true, params.privateRequiredMasks(2), 0xf, core.widths),
+    RtTargetIssuePathParams(core.requestEntryCount, core.bankCount, params.frontierSlots,
+      RtTarget.FrontierControlValue, popFrontierOnIssue = false, params.privateRequiredMasks(3), 0x0, core.widths)
   )
   private val paths = pathParams.map(path => Module(new RtTargetIssuePath(path)))
 
   val io = IO(new Bundle {
-    val readyMask = Input(Vec(4, UInt(core.requestEntryCount.W)))
+    val bankReadyMask = Input(Vec(4,
+      Vec(core.bankCount, UInt((core.requestEntryCount / core.bankCount).W))))
     val requestReadIndex = Output(Vec(4, UInt(core.widths.requestIndexBits.W)))
     val requestControl = Input(Vec(4, new RtRequestControlEntry(core.widths)))
     val stateWrite = Vec(4, Decoupled(new RtRequestControlUpdate(core.widths)))
@@ -82,7 +86,7 @@ class RtTargetSchedulerSet(params: RtTargetSchedulerSetParams) extends Module {
   })
 
   for (target <- 0 until 4) {
-    paths(target).io.readyMask := io.readyMask(target)
+    paths(target).io.bankReadyMask := io.bankReadyMask(target)
     paths(target).io.requestControl := io.requestControl(target)
     io.requestReadIndex(target) := paths(target).io.requestReadIndex
     io.stateWrite(target) <> paths(target).io.stateWrite

@@ -5,15 +5,15 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Cat, Decoupled, MuxLookup}
+import chisel3.util.{Cat, Decoupled, MuxLookup, PopCount}
 
-/** Live V5 execution loop on the current Ventus logical memory ports.
+/** Live V5 execution loop with one logical memory request/response channel.
   *
-  * All RequestControlStore mutations pass through one owner-preserving
-  * round-robin point.  Reservation, promotion, unit issue and Result Commit
+  * RequestControlStore mutations arbitrate independently in each physical bank.
+  * Reservation, promotion, unit issue and Result Commit
   * therefore change phase in the same handshake that transfers their transient
-  * owner.  The external memory ports are intentionally the current 128-byte
-  * logical contract; future shader-core interfaces are outside this module.
+  * owner.  The single logical 128-byte memory channel is independent of physical backend
+  * placement; the unified Memory Unit and port adapters compose at the SM boundary.
   */
 class RtProductionCore(
   params: RtCoreParams = RtCoreParams(),
@@ -32,17 +32,21 @@ class RtProductionCore(
     val placementValid = Input(Vec(params.warpCount, Bool()))
     val privateRegionBase = Input(Vec(params.warpCount, UInt(32.W)))
     val privateRegionLimit = Input(Vec(params.warpCount, UInt(32.W)))
-    val ownersQuiescent = Input(Vec(params.warpCount, Bool()))
 
-    val privateRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val privateResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
-    val globalRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val globalResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+    val memoryRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
+    val memoryResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+    val bankCommitMask = Output(UInt(params.bankCount.W))
+    val readyOccupancy = Output(Vec(4, UInt(chisel3.util.log2Ceil(params.requestEntryCount + 1).W)))
+    val bankConflictCycles = Output(Vec(4, UInt(32.W)))
+    val backendCreditStallCycles = Output(Vec(4, UInt(32.W)))
+    val unitStarvationCycles = Output(Vec(3, UInt(32.W)))
 
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
+    val traverseIssueEligible = Output(UInt(params.warpCount.W))
+    val releaseIssueEligible = Output(UInt(params.warpCount.W))
   })
 
   private val store = Module(new RtRequestControlStore(storeParams))
@@ -65,15 +69,16 @@ class RtProductionCore(
   frontend.io.placementValid := io.placementValid
   frontend.io.privateRegionBase := io.privateRegionBase
   frontend.io.privateRegionLimit := io.privateRegionLimit
-  frontend.io.ownersQuiescent := io.ownersQuiescent
   frontend.io.freeMask := store.io.freeMask
   io.resident := frontend.io.resident
+  io.traverseIssueEligible := frontend.io.traverseIssueEligible
+  io.releaseIssueEligible := frontend.io.releaseIssueEligible
   io.traverseWriteback <> frontend.io.traverseWriteback
   io.releaseCompletion <> frontend.io.releaseCompletion
   frontend.io.completion <> commit.io.completion
   frontend.io.resumeRequest <> resume.io.request
 
-  schedulers.io.readyMask := store.io.readyMask
+  schedulers.io.bankReadyMask := store.io.bankReadyMask
   for (target <- 0 until 4) {
     store.io.readIndex(1 + target) := schedulers.io.requestReadIndex(target)
     schedulers.io.requestControl(target) := store.io.controlRead(1 + target)
@@ -81,8 +86,8 @@ class RtProductionCore(
   store.io.readIndex(0) := frontend.io.controlReadIndex
   frontend.io.controlRead := store.io.controlRead(0)
 
-  // A reservation is visible to Operand Fetch in the exact cycle its
-  // READY->OPERAND_WAIT store update commits.
+  // Reservation, initial-private-read acceptance and READY->OPERAND_WAIT
+  // (including frontier pop) share exactly one handshake.
   private val reservations = Seq(
     operandFetch.io.nodeReservation,
     operandFetch.io.primitiveReservation,
@@ -107,15 +112,15 @@ class RtProductionCore(
   operandFetch.io.instanceUnitIssue <> schedulers.io.instanceUnitIssue
   operandFetch.io.frontierUnitIssue <> schedulers.io.frontierUnitIssue
 
-  private val storeWrites = Module(new RtResettableRRArbiter(
-    new RtRequestControlStoreWrite(storeParams), 14))
-  storeWrites.io.out.ready := true.B
-  store.io.write.valid := storeWrites.io.out.valid
-  store.io.write.bits := storeWrites.io.out.bits
-  store.io.bankWrite.foreach { write =>
-    write.valid := false.B
-    write.bits := 0.U.asTypeOf(write.bits)
+  private val storeWrites = Module(new RtBankedControlArbiter(storeParams, 14))
+  store.io.write.valid := false.B
+  store.io.write.bits := 0.U.asTypeOf(store.io.write.bits)
+  for (bank <- 0 until params.bankCount) {
+    storeWrites.io.out(bank).ready := true.B
+    store.io.bankWrite(bank).valid := storeWrites.io.out(bank).valid
+    store.io.bankWrite(bank).bits := storeWrites.io.out(bank).bits
   }
+  io.bankCommitMask := VecInit(storeWrites.io.out.map(_.fire)).asUInt
 
   private def mapUpdate(
     input: chisel3.util.DecoupledIO[RtRequestControlUpdate],
@@ -132,12 +137,50 @@ class RtProductionCore(
   storeWrites.io.in(0).bits := frontend.io.controlWrite.bits
   frontend.io.controlWrite.ready := storeWrites.io.in(0).ready
   for (target <- 0 until 4) {
+    val initialRead = operandFetch.io.initialPrivateRead(target)
+    initialRead.valid := false.B
+    initialRead.bits := 0.U.asTypeOf(initialRead.bits)
     mapUpdate(schedulers.io.stateWrite(target), storeWrites.io.in(1 + target))
+    // A blocked ingress must not win the Control arbiter and starve completion
+    // or response-driven progress. Its candidate stays READY with no pop.
+    storeWrites.io.in(1 + target).valid :=
+      schedulers.io.stateWrite(target).valid && initialRead.ready
+    schedulers.io.stateWrite(target).ready :=
+      storeWrites.io.in(1 + target).ready && initialRead.ready
+    when(schedulers.io.stateWrite(target).fire) {
+      initialRead.valid := true.B
+      initialRead.bits.blockAddress := schedulers.io.stateWrite(target).bits.control.privateSlotAddress
+      initialRead.bits.ownerRequestIndex := schedulers.io.stateWrite(target).bits.requestControlIndex
+      initialRead.bits.destinationIndex := reservedSlots(target)
+      initialRead.bits.fragmentValid := targets.privateRequiredMasks(target).U
+    }
     reservations(target).valid := schedulers.io.stateWrite(target).fire
     reservations(target).bits.slotIndex := reservedSlots(target)
     reservations(target).bits.ownerRequestIndex :=
       schedulers.io.stateWrite(target).bits.requestControlIndex
-    reservations(target).bits.control := schedulers.io.stateWrite(target).bits.control
+    reservations(target).bits.context.stackControl :=
+      schedulers.io.stateWrite(target).bits.control.stackControl
+    reservations(target).bits.context.frontierSlotClass :=
+      schedulers.io.stateWrite(target).bits.control.frontierSlotClass
+  }
+  for (target <- 0 until 4) {
+    assert(operandFetch.io.initialPrivateRead(target).fire === reservations(target).valid)
+    io.readyOccupancy(target) := PopCount(Cat(store.io.bankReadyMask(target).toSeq))
+    val bankConflict = RegInit(0.U(32.W))
+    val creditStall = RegInit(0.U(32.W))
+    when(storeWrites.io.conflict(1 + target)) { bankConflict := bankConflict + 1.U }
+    when(io.readyOccupancy(target).orR &&
+      (!schedulers.io.stateWrite(target).valid || !operandFetch.io.initialPrivateRead(target).ready)) {
+      creditStall := creditStall + 1.U
+    }
+    io.bankConflictCycles(target) := bankConflict
+    io.backendCreditStallCycles(target) := creditStall
+  }
+  for ((operand, target) <- Seq(compute.io.nodeOperand,
+    compute.io.primitiveOperand, compute.io.instanceOperand).zipWithIndex) {
+    val starvation = RegInit(0.U(32.W))
+    when(operand.ready && !operand.valid) { starvation := starvation + 1.U }
+    io.unitStarvationCycles(target) := starvation
   }
 
   private val promotions = Seq(
@@ -163,45 +206,32 @@ class RtProductionCore(
 
   // Unit issue releases the operation slot only after the matching
   // QUEUED->EXECUTING write and compute operand handshake are both accepted.
-  private val computeOperands = Seq(
-    compute.io.nodeOperand,
-    compute.io.primitiveOperand,
-    compute.io.instanceOperand,
-    stack.io.frontierOperation)
-  for (target <- 0 until 4) {
-    val operand = operandFetch.io.operand(target)
-    val cluster = computeOperands(target)
+  private def issueCompute[T <: RtOperationOperand](
+    operand: chisel3.util.DecoupledIO[T],
+    cluster: chisel3.util.DecoupledIO[T],
+    target: Int
+  ): Unit = {
     val write = storeWrites.io.in(9 + target)
-    val executing = Wire(new RtRequestControlEntry(params.widths))
-    executing := operand.bits.control
-    executing.phase := RtRequestPhase.Executing
     write.valid := operand.valid && cluster.ready
     write.bits := 0.U.asTypeOf(write.bits)
     write.bits.requestControlIndex := operand.bits.requestControlIndex
-    write.bits.control := executing
+    write.bits.executeOnly := true.B
     cluster.valid := operand.valid && write.ready
     cluster.bits := operand.bits
-    cluster.bits.control := executing
     operand.ready := cluster.ready && write.ready
+    assert(cluster.fire === write.fire,
+      "RT unit owner transfer and execute-only Control update must be atomic")
   }
+  issueCompute(operandFetch.io.nodeOperand, compute.io.nodeOperand, 0)
+  issueCompute(operandFetch.io.primitiveOperand, compute.io.primitiveOperand, 1)
+  issueCompute(operandFetch.io.instanceOperand, compute.io.instanceOperand, 2)
+  issueCompute(operandFetch.io.frontierOperand, stack.io.frontierOperation, 3)
 
   private val faultResults = Seq(
     schedulers.io.nodeFaultResult,
     schedulers.io.primitiveFaultResult,
     schedulers.io.instanceFaultResult,
     schedulers.io.frontierFaultResult)
-  private def residentPdsAddress(
-    hardwareWarpId: UInt,
-    laneId: UInt
-  ): UInt = {
-    val warpInRange = hardwareWarpId < params.warpCount.U
-    val laneInRange = laneId < params.laneCount.U
-    val safeWarp = Mux(warpInRange, hardwareWarpId, 0.U)
-    val safeLane = Mux(laneInRange, laneId, 0.U)
-    Mux(warpInRange && laneInRange,
-      frontend.io.resident(safeWarp).softwarePdsAddress(safeLane), 0.U)
-  }
-
   // Producer-local classifiers retain the unit holding register as the unique
   // owner until exactly one downstream ingress accepts the result.
   private val nodeComplex = compute.io.nodeResult.bits.header.resultKind ===
@@ -225,21 +255,6 @@ class RtProductionCore(
   compute.io.instanceResult.ready := Mux(instanceComplex,
     stack.io.instanceResult.ready, instanceAdapter.io.result.ready)
 
-  nodeAdapter.io.pdsAddress := residentPdsAddress(
-    compute.io.nodeResult.bits.context.hardwareWarpId,
-    compute.io.nodeResult.bits.context.laneId)
-  stack.io.nodePdsAddress := nodeAdapter.io.pdsAddress
-  primitiveAdapter.io.pdsAddress := residentPdsAddress(
-    compute.io.primitiveResult.bits.context.hardwareWarpId,
-    compute.io.primitiveResult.bits.context.laneId)
-  instanceAdapter.io.pdsAddress := residentPdsAddress(
-    compute.io.instanceResult.bits.context.hardwareWarpId,
-    compute.io.instanceResult.bits.context.laneId)
-  stack.io.instancePdsAddress := instanceAdapter.io.pdsAddress
-  stack.io.frontierPdsAddress := residentPdsAddress(
-    operandFetch.io.operand(3).bits.control.hardwareWarpId,
-    operandFetch.io.operand(3).bits.control.laneId(params.laneIndexBits - 1, 0))
-
   for (target <- 0 until 4) {
     store.io.readIndex(9 + target) := faultResults(target).bits.promotion.ownerRequestIndex
     val adapter = faultAdapters(target)
@@ -249,20 +264,12 @@ class RtProductionCore(
       faultResults(target).bits.promotion.ownerRequestIndex
     adapter.io.result.bits.header.producerKind := target.U
     adapter.io.result.bits.header.resultKind := RtResultKind.FaultValue.U
-    adapter.io.result.bits.context.hardwareWarpId :=
-      store.io.controlRead(9 + target).hardwareWarpId
-    adapter.io.result.bits.context.laneId :=
-      store.io.controlRead(9 + target).laneId(params.laneIndexBits - 1, 0)
     adapter.io.result.bits.context.postPopStackControl :=
       store.io.controlRead(9 + target).stackControl
     adapter.io.result.bits.context.frontierSlotClass :=
       store.io.controlRead(9 + target).frontierSlotClass
-    adapter.io.result.bits.context.hotControlSnapshot := 0.U
     adapter.io.result.bits.faultFacts :=
       Cat(faultResults(target).bits.promotion.faultClass, 0.U(96.W))
-    adapter.io.pdsAddress := residentPdsAddress(
-      adapter.io.result.bits.context.hardwareWarpId,
-      adapter.io.result.bits.context.laneId)
     faultResults(target).ready := adapter.io.result.ready
   }
 
@@ -278,6 +285,22 @@ class RtProductionCore(
   store.io.readIndex(13) := commit.io.controlReadIndex
   commit.io.controlRead := store.io.controlRead(13)
   commit.io.commitStateRead := store.io.commitStateRead(13)
+  // One selected Commit owner performs the PDS lookup. This is a combinational
+  // metadata read, not another memory request or a queued asynchronous reply.
+  private val pdsLookup = commit.io.pdsLookup
+  private val pdsWarp = frontend.io.resident(pdsLookup.bits.hardwareWarpId)
+  private val pdsLane = pdsLookup.bits.laneId(params.laneIndexBits - 1, 0)
+  commit.io.pdsRead.valid := pdsLookup.valid
+  commit.io.pdsRead.bits := pdsWarp.softwarePdsAddress(pdsLane)
+  when(pdsLookup.valid) {
+    assert(pdsLookup.bits.hardwareWarpId < params.warpCount.U)
+    assert(pdsLookup.bits.laneId < params.laneCount.U)
+    assert(pdsWarp.state =/= RtResidentState.Unbound &&
+      pdsWarp.liveRequestMask(pdsLane) &&
+      pdsWarp.laneRequestIndex(pdsLane) ===
+        pdsLookup.bits.requestControlIndex,
+      "RT Commit PDS lookup must retain its matching resident binding")
+  }
   storeWrites.io.in(13).valid := commit.io.controlWrite.valid
   storeWrites.io.in(13).bits := commit.io.controlWrite.bits
   commit.io.controlWrite.ready := storeWrites.io.in(13).ready
@@ -286,47 +309,25 @@ class RtProductionCore(
   commit.io.privateAck <> publisher.io.privateAck
   commit.io.boundaryAck <> publisher.io.boundaryAck
 
-  private val privateMemoryArbiter = Module(new RtResettableRRArbiter(
+  private val memoryRequests = Module(new RtResettableRRArbiter(
     new RtMemReq128(params, destinationIndexBits), 3))
-  privateMemoryArbiter.io.in(0) <> operandFetch.io.privateRequest
-  privateMemoryArbiter.io.in(1) <> publisher.io.privateRequest
-  privateMemoryArbiter.io.in(2) <> resume.io.privateRequest
-  io.privateRequest <> privateMemoryArbiter.io.out
-  operandFetch.io.privateResponse.valid := io.privateResponse.valid &&
-    io.privateResponse.bits.destinationKind === RtMemDestinationKind.Operand
-  operandFetch.io.privateResponse.bits := io.privateResponse.bits
-  publisher.io.privateResponse.valid := io.privateResponse.valid &&
-    io.privateResponse.bits.destinationKind === RtMemDestinationKind.PrivateCommit
-  publisher.io.privateResponse.bits := io.privateResponse.bits
-  resume.io.privateResponse.valid := io.privateResponse.valid &&
-    io.privateResponse.bits.destinationKind === RtMemDestinationKind.Resume
-  resume.io.privateResponse.bits := io.privateResponse.bits
-  io.privateResponse.ready := MuxLookup(io.privateResponse.bits.destinationKind,
-    false.B)(Seq(
-      RtMemDestinationKind.Operand -> operandFetch.io.privateResponse.ready,
-      RtMemDestinationKind.PrivateCommit -> publisher.io.privateResponse.ready,
-      RtMemDestinationKind.Resume -> resume.io.privateResponse.ready))
-
-  private val globalMemoryArbiter = Module(new RtResettableRRArbiter(
-    new RtMemReq128(params, destinationIndexBits), 3))
-  globalMemoryArbiter.io.in(0) <> operandFetch.io.globalRequest
-  globalMemoryArbiter.io.in(1) <> publisher.io.globalRequest
-  globalMemoryArbiter.io.in(2) <> resume.io.globalRequest
-  io.globalRequest <> globalMemoryArbiter.io.out
-  operandFetch.io.globalResponse.valid := io.globalResponse.valid &&
-    io.globalResponse.bits.destinationKind === RtMemDestinationKind.Operand
-  operandFetch.io.globalResponse.bits := io.globalResponse.bits
-  publisher.io.globalResponse.valid := io.globalResponse.valid &&
-    io.globalResponse.bits.destinationKind === RtMemDestinationKind.Boundary
-  publisher.io.globalResponse.bits := io.globalResponse.bits
-  resume.io.globalResponse.valid := io.globalResponse.valid &&
-    io.globalResponse.bits.destinationKind === RtMemDestinationKind.Resume
-  resume.io.globalResponse.bits := io.globalResponse.bits
-  io.globalResponse.ready := MuxLookup(io.globalResponse.bits.destinationKind,
-    false.B)(Seq(
-      RtMemDestinationKind.Operand -> operandFetch.io.globalResponse.ready,
-      RtMemDestinationKind.Boundary -> publisher.io.globalResponse.ready,
-      RtMemDestinationKind.Resume -> resume.io.globalResponse.ready))
+  memoryRequests.io.in(0) <> operandFetch.io.memoryRequest
+  memoryRequests.io.in(1) <> publisher.io.memoryRequest
+  memoryRequests.io.in(2) <> resume.io.memoryRequest
+  io.memoryRequest <> memoryRequests.io.out
+  val role = io.memoryResponse.bits.destinationKind
+  operandFetch.io.memoryResponse.valid := io.memoryResponse.valid && role === RtMemDestinationKind.Operand
+  publisher.io.memoryResponse.valid := io.memoryResponse.valid &&
+    (role === RtMemDestinationKind.PrivateCommit || role === RtMemDestinationKind.Boundary)
+  resume.io.memoryResponse.valid := io.memoryResponse.valid && role === RtMemDestinationKind.Resume
+  operandFetch.io.memoryResponse.bits := io.memoryResponse.bits
+  publisher.io.memoryResponse.bits := io.memoryResponse.bits
+  resume.io.memoryResponse.bits := io.memoryResponse.bits
+  io.memoryResponse.ready := MuxLookup(role, false.B)(Seq(
+    RtMemDestinationKind.Operand -> operandFetch.io.memoryResponse.ready,
+    RtMemDestinationKind.PrivateCommit -> publisher.io.memoryResponse.ready,
+    RtMemDestinationKind.Boundary -> publisher.io.memoryResponse.ready,
+    RtMemDestinationKind.Resume -> resume.io.memoryResponse.ready))
 
   private val faults = Module(new RtResettableRRArbiter(
     new RtProtocolFault(params.widths), 5))

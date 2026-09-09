@@ -138,8 +138,15 @@ class MSHR(val bABits: Int, val tIWidth: Int, val InstrIdBits: Int, val NMshrEnt
   val probestatus = RegInit(false.B)
   val MSHR_st1 = Module(new Queue(new MSHRpipe1Reg(NMshrEntry,log2Up(NMshrSubEntry)+1),1,true,false))
   val releasing_stall = RegInit(VecInit(Seq.fill(NMshrEntry)(false.B)))
+  // A lower response may need several cycles to drain all target subentries.
+  // DataCachev2 is also allowed to insert a write-ack bypass cycle while that
+  // read response remains at the memRsp_Q head.  Keep ownership sticky across
+  // such a valid bubble: otherwise the just-drained entry can be reused, and
+  // the old line data is paired with the new entry's targetInfo when the held
+  // response becomes visible again.
+  val releaseInProgress = releasing_stall.asUInt.orR
 
-  io.releasing_stall := releasing_stall.asUInt.orR
+  io.releasing_stall := releaseInProgress
   io.releasing_valid := io.missRspIn.valid
   io.releasing_blockAddr := blockAddr_Access(io.missRspIn.bits.instrId)
   io.empty := !entry_valid.orR
@@ -198,7 +205,7 @@ class MSHR(val bABits: Int, val tIWidth: Int, val InstrIdBits: Int, val NMshrEnt
   io.mshrStatus_st0 := mshrStatus_st0
   // missRspIn 优先：同拍有 missRspIn 时禁止 missReq 参与分配/探测，避免 ready 语义被 missReq.valid 阻塞
   val missRspHasPriority = io.missRspIn.valid
-  val missReqValid = io.missReq.valid && !missRspHasPriority
+  val missReqValid = io.missReq.valid && !missRspHasPriority && !releaseInProgress
   /*PRIMARY_AVAIL         000
   * PRIMARY_FULL          001
   * SECONDARY_AVAIL       010
@@ -341,7 +348,9 @@ class MSHR(val bABits: Int, val tIWidth: Int, val InstrIdBits: Int, val NMshrEnt
   io.full := entryStatus.io.full
   //  ******     mshr::allocate_vec_sub/allocate_vec_main     ******
   /*0:PRIMARY_AVAIL 1:PRIMARY_FULL 2:SECONDARY_AVAIL 3:SECONDARY_FULL*/
-  io.missReq.ready := !(mshrStatus_st1_w === 1.U || mshrStatus_st1_w === 3.U ) && !missRspHasPriority
+  io.missReq.ready :=
+    !(mshrStatus_st1_w === 1.U || mshrStatus_st1_w === 3.U) &&
+      !missRspHasPriority && !releaseInProgress
   assert(!io.missReq.fire || (io.missReq.fire && !io.missRspIn.fire), "MSHR cant have Req & Rsp valid in same cycle, later the prior")
   val real_SRAMAddrUp = Mux(secondaryMiss, OHToUInt(entryMatchProbe_st1), entryStatus.io.next)
   val real_SRAMAddrDown = Mux(secondaryMiss,subEntryIdx_st1, 0.U)
@@ -415,7 +424,7 @@ class MSHR(val bABits: Int, val tIWidth: Int, val InstrIdBits: Int, val NMshrEnt
   }
 
   for (iofEn <- 0 until NMshrEntry) {
-    when(iofEn.asUInt === entryMatchMissRsp && io.missRspIn.fire && releasing_stall(iofEn)) {
+    when(iofEn.asUInt === entryMatchMissRsp && io.missRspIn.fire) {
       releasing_stall(iofEn) := false.B
     }.elsewhen(iofEn.asUInt === entryMatchMissRsp && io.missRspIn.valid && !releasing_stall(iofEn)) {
       releasing_stall(iofEn) := true.B
@@ -518,4 +527,3 @@ class SpecialMSHR(val bABits: Int, val tIWidth: Int, val InstrIdBits: Int, val N
   when(mshrUsedCnt > mshrMaxUsed){ mshrMaxUsed := mshrUsedCnt }
   dontTouch(mshrMaxUsed)
 }
-

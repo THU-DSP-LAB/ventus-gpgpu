@@ -37,6 +37,8 @@ class RtOperationSlotCommon(widths: RtV5BundleWidths) extends Bundle {
 class RtOperationSlotReservation(widths: RtV5BundleWidths) extends Bundle {
   val ownerRequestIndex = UInt(widths.requestIndexBits.W)
   val privateRequiredMask = UInt(4.W)
+  // Requests accepted into the memory ingress in the reservation handshake.
+  val privateIssuedMask = UInt(4.W)
   val globalRequiredMask = UInt(4.W)
 }
 
@@ -96,17 +98,20 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
   )
 
   val operandsComplete =
-    nextPrivateReceived === slot.privateRequiredMask &&
-      nextGlobalReceived === slot.globalRequiredMask
+    slot.privateReceivedMask === slot.privateRequiredMask &&
+      slot.globalReceivedMask === slot.globalRequiredMask
   val faultDrained =
-    nextPrivateReceived === nextPrivateIssued &&
-      nextGlobalReceived === nextGlobalIssued
+    slot.privateReceivedMask === slot.privateIssuedMask &&
+      slot.globalReceivedMask === slot.globalIssuedMask
 
+  // Do not bypass a live response/progress event into promotion, Control
+  // reads, bank arbitration and every competing producer's write enable.
+  // Complete/drained facts become visible after their existing slot register.
   io.promote.valid := collecting && io.ownerMayAdvance &&
-    Mux(nextAccessFault, faultDrained, operandsComplete)
+    Mux(slot.accessFault, faultDrained, operandsComplete)
   io.promote.bits.ownerRequestIndex := slot.ownerRequestIndex
-  io.promote.bits.accessFault := nextAccessFault
-  io.promote.bits.faultClass := nextFaultClass
+  io.promote.bits.accessFault := slot.accessFault
+  io.promote.bits.faultClass := slot.faultClass
 
   io.unitIssue.valid := slot.state === RtOperationSlotState.ReadyForUnit
   io.unitIssue.bits := slot.ownerRequestIndex
@@ -117,10 +122,11 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
   io.faultResult.bits.faultClass := slot.faultClass
 
   when(io.reserve.fire) {
+    assert((io.reserve.bits.privateIssuedMask & ~io.reserve.bits.privateRequiredMask) === 0.U)
     slot.state := RtOperationSlotState.ReservedCollecting
     slot.ownerRequestIndex := io.reserve.bits.ownerRequestIndex
     slot.privateRequiredMask := io.reserve.bits.privateRequiredMask
-    slot.privateIssuedMask := 0.U
+    slot.privateIssuedMask := io.reserve.bits.privateIssuedMask
     slot.privateReceivedMask := 0.U
     slot.globalRequiredMask := io.reserve.bits.globalRequiredMask
     slot.globalIssuedMask := 0.U
@@ -156,11 +162,21 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
     )
     assert(
       (nextPrivateReceived & ~nextPrivateIssued) === 0.U,
-      "RT private response has no accepted request owner"
+      p"RT private response has no accepted request owner: " +
+        p"owner=${slot.ownerRequestIndex} required=0x${Hexadecimal(slot.privateRequiredMask)} " +
+        p"issuedOld=0x${Hexadecimal(slot.privateIssuedMask)} " +
+        p"issuedEvent=0x${Hexadecimal(io.progress.bits.privateIssuedMask)} " +
+        p"receivedOld=0x${Hexadecimal(slot.privateReceivedMask)} " +
+        p"receivedEvent=0x${Hexadecimal(io.progress.bits.privateReceivedMask)}"
     )
     assert(
       (nextGlobalReceived & ~nextGlobalIssued) === 0.U,
-      "RT global response has no accepted request owner"
+      p"RT global response has no accepted request owner: " +
+        p"owner=${slot.ownerRequestIndex} required=0x${Hexadecimal(slot.globalRequiredMask)} " +
+        p"issuedOld=0x${Hexadecimal(slot.globalIssuedMask)} " +
+        p"issuedEvent=0x${Hexadecimal(io.progress.bits.globalIssuedMask)} " +
+        p"receivedOld=0x${Hexadecimal(slot.globalReceivedMask)} " +
+        p"receivedEvent=0x${Hexadecimal(io.progress.bits.globalReceivedMask)}"
     )
     when(slot.accessFault) {
       assert(io.progress.bits.privateIssuedMask === 0.U)

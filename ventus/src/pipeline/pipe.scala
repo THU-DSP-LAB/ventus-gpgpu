@@ -17,6 +17,22 @@ import top.parameters._
 import gvm._
 import rtcore._
 
+object PipelineExecutionMask {
+  def forVectorIssue(
+      collectedMask: Vec[Bool],
+      simtMask: UInt,
+      scalarSfu: Bool): Vec[Bool] = {
+    val activeVectorMask = VecInit(collectedMask.zipWithIndex.map {
+      case (laneValid, lane) => laneValid && simtMask(lane)
+    })
+    val scalarLaneMask = VecInit(Seq.tabulate(collectedMask.length) {
+      case 0 => collectedMask(0)
+      case _ => false.B
+    })
+    Mux(scalarSfu, scalarLaneMask, activeVectorMask)
+  }
+}
+
 class ICachePipeReq_np extends Bundle {
   val addr = UInt(32.W)
   val mask = UInt(num_fetch.W)
@@ -95,16 +111,14 @@ class pipe() extends Module{
   val tensorcore=Module(new vTCexe)
   val lsu2wb=Module(new LSU2WB)
   val wb=Module(new Writeback(6,8))
-  val rtParams = RtCoreParams(
-    requestEntryCount = num_warp * num_thread,
+  val rtElaborationProfile = RtCoreElaborationProfile.fromEnvironment(
     warpCount = num_warp,
     laneCount = num_thread,
     destinationVregBits = regidx_width + regext_width)
-  val rtBoundaryParams = RtSharedLsuBoundaryParams(rtParams)
-  val rtAdapter = Module(new RtShaderCoreAdapter(rtParams))
-  val rtCore = Module(new RtProductionCore(rtParams))
-  val rtPrivatePort = Module(new RtCurrentVentusSharedMemoryPort(rtBoundaryParams))
-  val rtGlobalPort = Module(new RtCurrentVentusDCachePort(rtBoundaryParams))
+  val rtParams = rtElaborationProfile.core
+  val rtBoundaryParams = RtMemoryUnitParams(rtParams, outstandingEntryCount = rt_outstanding_entries)
+  val rtSubsystem = Module(new RtSubsystem(rtElaborationProfile))
+  val rtMemory = Module(new RtCurrentVentusMemoryBackend(rtBoundaryParams))
 
   private val rtPlacementValid = RegInit(VecInit(Seq.fill(num_warp)(false.B)))
   private val rtPrivateRegionBase = RegInit(VecInit(Seq.fill(num_warp)(0.U(32.W))))
@@ -257,15 +271,35 @@ class pipe() extends Module{
   io.icache_rsp.ready:=ibuffer.io.in.ready
 
   //val ibuffer_ready=Wire(Vec(num_warp,Bool()))
-  warp_sche.io.exe_busy := rtAdapter.io.hardOpBusyMask
+  // RtShaderCoreAdapter is a single multi-cycle packetizer.  Reserve it when the
+  // RT instruction leaves ibuffer, before the scoreboard and execution queues
+  // can accumulate younger RT operations behind it.  The reservation ends at
+  // the final accepted packet beat, not at traversal/release completion.
+  // Eligibility supplied by
+  // the frontend lets paused resident resume/release operations bypass fresh
+  // admissions that cannot currently reserve a whole mask.
+  val rtIssuePipelineReserved = RegInit(false.B)
+  val rtInstructionIssued = WireInit(false.B)
 
   for (i <- 0 until num_warp) {
+    val ctrl = ibuffer.io.out(i).bits
+    val rtTraverseEligible = rtSubsystem.io.traverseIssueEligible(i)
+    val rtReleaseEligible = rtSubsystem.io.releaseIssueEligible(i)
+    val rtOperationEligible = Mux(ctrl.rt_cmd === RtDecodeCmd.Traverse,
+      rtTraverseEligible,
+      Mux(ctrl.rt_cmd === RtDecodeCmd.Release, rtReleaseEligible, true.B))
+    val rtBlocked = ctrl.rt_cmd =/= RtDecodeCmd.None &&
+      (rtIssuePipelineReserved || !rtOperationEligible)
     ibuffer2issue.io.in(i).bits:=ibuffer.io.out(i).bits
-    ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid & warp_sche.io.warp_ready(i)
-    ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready & warp_sche.io.warp_ready(i)
+    ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid &
+      warp_sche.io.warp_ready(i) & !rtBlocked
+    ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready &
+      warp_sche.io.warp_ready(i) & !rtBlocked
     if(SINGLE_INST) {ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid & !scoreb(i).delay
       ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready & !scoreb(i).delay}
-    val ctrl=ibuffer.io.out(i).bits
+    when(ibuffer2issue.io.in(i).fire && ctrl.rt_cmd =/= RtDecodeCmd.None) {
+      rtInstructionIssued := true.B
+    }
     /*ibuffer_ready(i):=Mux(ctrl.sfu,sfu.io.in.ready,
       Mux(ctrl.fp,fpu.io.in.ready,
         Mux(ctrl.csr.orR,csrfile.io.in.ready,
@@ -293,6 +327,14 @@ class pipe() extends Module{
     when(warp_sche.io.branch.fire&(warp_sche.io.branch.bits.wid===i.asUInt)){scoreb(i).br_ctrl:=true.B}.
       elsewhen(warp_sche.io.warp_control.fire&(warp_sche.io.warp_control.bits.ctrl.wid===i.asUInt)){scoreb(i).br_ctrl:=true.B}.
       elsewhen(simt_stack.io.complete.valid&(simt_stack.io.complete.bits===i.asUInt)){scoreb(i).br_ctrl:=true.B}
+  }
+  when(rtInstructionIssued) {
+    assert(!rtIssuePipelineReserved,
+      "multiple RT hard operations entered the single shader-core adapter")
+    rtIssuePipelineReserved := true.B
+  }
+  when(rtSubsystem.io.packetTransferComplete) {
+    rtIssuePipelineReserved := false.B
   }
   val op_colV_in_wid = Wire(UInt(depth_warp.W))
   val op_colV_out_wid = Wire(UInt(depth_warp.W))
@@ -332,6 +374,7 @@ class pipe() extends Module{
   operand_collector.io.writeScalarCtrl<>wb.io.out_x
 
   simt_stack.io.input_wid:=operand_collector.io.out(0).bits.control.wid//ibuffer2issue.io.out.bits.wid
+  simt_stack.io.scalar_input_wid := operand_collector.io.out(1).bits.control.wid
   csrfile.io.simt_wid := operand_collector.io.out(0).bits.control.wid // todo check this
 
   when(io.icache_req.fire&(io.icache_req.bits.warpid===2.U)){
@@ -396,7 +439,11 @@ class pipe() extends Module{
     exe_dataX.io.enq.bits.in1 := operand_collector.io.out(1).bits.alu_src1
     exe_dataX.io.enq.bits.in2 := operand_collector.io.out(1).bits.alu_src2
     exe_dataX.io.enq.bits.in3 := operand_collector.io.out(1).bits.alu_src3
-    exe_dataX.io.enq.bits.mask.foreach(_ := true.B)
+    // The scalar collector intentionally represents an unmasked scalar
+    // instruction as lane 0 only.  CSR instructions on this path may still
+    // produce a vector result, so carry the warp's SIMT execution mask rather
+    // than the collector's scalar operand mask.
+    exe_dataX.io.enq.bits.mask := simt_stack.io.scalar_out_mask.asBools
     exe_dataX.io.enq.valid:=operand_collector.io.out(1).valid
     operand_collector.io.out(1).ready := exe_dataX.io.enq.ready
 
@@ -404,7 +451,16 @@ class pipe() extends Module{
     exe_dataV.io.enq.bits.in1 := operand_collector.io.out(0).bits.alu_src1
     exe_dataV.io.enq.bits.in2 := operand_collector.io.out(0).bits.alu_src2
     exe_dataV.io.enq.bits.in3 := operand_collector.io.out(0).bits.alu_src3
-    exe_dataV.io.enq.bits.mask := (operand_collector.io.out(0).bits.mask.zipWithIndex.map { case (x, y) => x & simt_stack.io.out_mask(y) })
+    // SFU operations share the vector issue path even when the instruction is
+    // scalar.  Such an instruction executes in the collector's physical lane
+    // 0; it must not disappear merely because architectural lane 0 is inactive
+    // in the current divergent SIMT branch.
+    val scalarSfu = operand_collector.io.out(0).bits.control.sfu &&
+      !operand_collector.io.out(0).bits.control.isvec
+    exe_dataV.io.enq.bits.mask := PipelineExecutionMask.forVectorIssue(
+      operand_collector.io.out(0).bits.mask,
+      simt_stack.io.out_mask,
+      scalarSfu)
     exe_dataV.io.enq.valid := operand_collector.io.out(0).valid
     operand_collector.io.out(0).ready := exe_dataV.io.enq.ready
   }
@@ -414,7 +470,7 @@ class pipe() extends Module{
 
   issueV.io.out_vALU<>valu.io.in
   issueX.io.out_vALU.ready := false.B
-  rtAdapter.io.in <> issueV.io.out_RT
+  rtSubsystem.io.in <> issueV.io.out_RT
   issueX.io.out_RT.ready := false.B
   issueV.io.out_LSU<>lsu.io.lsu_req
   issueX.io.out_LSU.ready := false.B
@@ -452,40 +508,33 @@ class pipe() extends Module{
 
   lsu.io.lsu_rsp<>lsu2wb.io.lsu_rsp
 
-  rtGlobalPort.io.normalRequest <> lsu.io.dcache_req
-  lsu.io.dcache_rsp <> rtGlobalPort.io.normalResponse
-  io.dcache_req <> rtGlobalPort.io.memoryRequest
-  rtGlobalPort.io.memoryResponse <> io.dcache_rsp
-  rtPrivatePort.io.normalRequest <> lsu.io.shared_req
-  lsu.io.shared_rsp <> rtPrivatePort.io.normalResponse
-  io.shared_req <> rtPrivatePort.io.memoryRequest
-  rtPrivatePort.io.memoryResponse <> io.shared_rsp
+  rtMemory.io.globalNormalRequest <> lsu.io.dcache_req
+  lsu.io.dcache_rsp <> rtMemory.io.globalNormalResponse
+  io.dcache_req <> rtMemory.io.globalRequest
+  rtMemory.io.globalResponse <> io.dcache_rsp
+  rtMemory.io.sharedNormalRequest <> lsu.io.shared_req
+  lsu.io.shared_rsp <> rtMemory.io.sharedNormalResponse
+  io.shared_req <> rtMemory.io.sharedRequest
+  rtMemory.io.sharedResponse <> io.shared_rsp
 
-  rtCore.io.privateRequest <> rtPrivatePort.io.logicalRequest
-  rtCore.io.privateResponse <> rtPrivatePort.io.logicalResponse
-  rtCore.io.globalRequest <> rtGlobalPort.io.logicalRequest
-  rtCore.io.globalResponse <> rtGlobalPort.io.logicalResponse
-  rtCore.io.issueHeader <> rtAdapter.io.issueHeader
-  rtCore.io.issueLaneBeat <> rtAdapter.io.issueLaneBeat
-  rtAdapter.io.traverseWriteback <> rtCore.io.traverseWriteback
-  rtAdapter.io.releaseCompletion <> rtCore.io.releaseCompletion
-  rtAdapter.io.protocolFault <> rtCore.io.protocolFault
-  rtCore.io.fenceReady := lsu.io.fence_end.asBools
-  rtCore.io.placementValid := rtPlacementValid
-  rtCore.io.privateRegionBase := rtPrivateRegionBase
-  rtCore.io.privateRegionLimit := rtPrivateRegionLimit
-  val rtMemoryQuiescent = rtPrivatePort.io.outstandingMask === 0.U &&
-    rtGlobalPort.io.outstandingMask === 0.U
-  rtCore.io.ownersQuiescent.foreach(_ := rtMemoryQuiescent)
+  rtMemory.io.rtRequest <> rtSubsystem.io.memoryRequest
+  rtSubsystem.io.memoryResponse <> rtMemory.io.rtResponse
+  rtSubsystem.io.fenceReady := lsu.io.fence_end.asBools
+  rtSubsystem.io.placementValid := rtPlacementValid
+  rtSubsystem.io.privateRegionBase := rtPrivateRegionBase
+  rtSubsystem.io.privateRegionLimit := rtPrivateRegionLimit
 
-  rtAdapter.io.releaseRetire.ready := true.B
-  rtAdapter.io.faultToWarp.ready := true.B
-  when(rtAdapter.io.faultToWarp.valid) {
-    assert(false.B, "RT protocol fault reached the current fail-closed warp sink")
+  rtSubsystem.io.releaseRetire.ready := true.B
+  rtSubsystem.io.faultToWarp.ready := true.B
+  when(rtSubsystem.io.faultToWarp.valid) {
+    val fault = rtSubsystem.io.faultToWarp.bits
+    assert(false.B,
+      p"RT protocol fault cause=0x${Hexadecimal(fault.cause)} " +
+      p"warp=${Decimal(fault.hardwareWarpId)} pc=0x${Hexadecimal(fault.issuePc)} " +
+      p"laneMask=0x${Hexadecimal(fault.affectedLaneMask)}")
   }
-  rtPrivatePort.io.protocolFault.ready := true.B
-  rtGlobalPort.io.protocolFault.ready := true.B
-  when(rtPrivatePort.io.protocolFault.valid || rtGlobalPort.io.protocolFault.valid) {
+  rtSubsystem.io.memoryProtocolFault.ready := true.B
+  when(rtSubsystem.io.memoryProtocolFault.valid) {
     assert(false.B, "RT memory outstanding ownership protocol fault")
   }
 
@@ -502,7 +551,7 @@ class pipe() extends Module{
   wb.io.in_v(4)<>mul.io.out_v
   wb.io.in_v(5)<>tensorcore.io.out_v
   wb.io.in_v(6)<>csrfile.io.out_v
-  wb.io.in_v(7) <> rtAdapter.io.vectorWriteback
+  wb.io.in_v(7) <> rtSubsystem.io.vectorWriteback
 
   val activeCycles = RegInit(0.U(64.W))
   val totalScalarIssued = RegInit(0.U(64.W))
@@ -526,13 +575,13 @@ class pipe() extends Module{
 
   val anyBufferedInst = VecInit(ibuffer.io.out.map(_.valid)).asUInt.orR
   val anySchedulableInst = VecInit((0 until num_warp).map(i => ibuffer.io.out(i).valid && warp_sche.io.warp_ready(i))).asUInt.orR
-  val anyScoreExeBlockedInst = VecInit((0 until num_warp).map(i => ibuffer.io.out(i).valid && (scoreboardBusy(i) || warp_sche.io.exe_busy(i)))).asUInt.orR
+  val anyScoreboardBlockedInst = VecInit((0 until num_warp).map(i => ibuffer.io.out(i).valid && scoreboardBusy(i))).asUInt.orR
   val anyBarrierBlockedInst = VecInit((0 until num_warp).map(i => ibuffer.io.out(i).valid && warp_sche.io.barrier_busy(i))).asUInt.orR
   val noIssueFire = !issueX.io.in.fire && !issueV.io.in.fire
   val noIssueInput = !issueX.io.in.valid && !issueV.io.in.valid
-  val dataDepStall = noIssueFire && noIssueInput && anyBufferedInst && !anySchedulableInst && anyScoreExeBlockedInst
+  val dataDepStall = noIssueFire && noIssueInput && anyBufferedInst && !anySchedulableInst && anyScoreboardBlockedInst
   val barrierStall = noIssueFire && noIssueInput && anyBufferedInst && !anySchedulableInst &&
-    !anyScoreExeBlockedInst && anyBarrierBlockedInst
+    !anyScoreboardBlockedInst && anyBarrierBlockedInst
   val frontendStall = noIssueFire && noIssueInput && !dataDepStall && !barrierStall
 
   val flushEvent = warp_sche.io.flush.valid && !RegNext(warp_sche.io.flush.valid, false.B)

@@ -89,19 +89,37 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
     // pipelines
   val coreReqPipe = Module(new CoreReqPipe)
   val memRspPipe = Module(new MemRspPipe)
-  // [bfs4096-005] memRsp_Q 2→8, memReq_Q 8→32: L1↔L2 dead embrace 缓解
-  // 因果链 (run_d_postfix hang @3_750_265 ps): memRsp_Q 满(2)+ tagRequestStatus
-  // FSM 卡 memReq state + WSHR slot 9 read 序列化 → memReq_Q 反压 → MemRspPipe
-  // 永不让出 → fill 永不前进 → 死锁。memReq_Q=32 对齐 per-SM source identity
-  // 上限 (WSHR16+MSHR16)，memRsp_Q=8 给 fill 流水线足够 burst 缓冲。
-  // 注: 治标 (降低触发概率)，不治本 (MemRspPipe FSM 缺陷封存)。
-  val memRsp_Q = Module(new Queue(new DCacheMemRsp,entries = 8,flow=false,pipe=false))
-  val memReq_Q = Module(new Queue(new WshrMemReqV2,entries = 32,flow=false,pipe=false))
+  // [bfs4096-005] memRsp_Q 2→8, memReq_Q 8→32。
+  // 普通 miss/write 请求可占满 memReq_Q；cached fill 若同时替换 dirty victim，
+  // MemRspPipe 必须先保存 writeback 才能提交 fill。若 writeback 也直接争用已满的
+  // memReq_Q，就会形成 memRsp_Q -> MemRspPipe -> memReq_Q 的环形等待。
+  // dirtyReplaceEscapeQ 是该依赖的 escape buffer：先完整锁存 victim 请求并释放
+  // MemRspPipe，再以最高优先级直接送入 st3，完全绕过普通请求 FIFO。它必须
+  // 能为 memRsp_Q 中每个待处理 fill 保存一个 victim；单项 skid 在已有 victim
+  // 等待 L2、而 SourceD 同时返回另一个会替换 dirty line 的 fill 时仍会闭环。
+  // 它修复协议环，不扩大 WSHR/MSHR。
+  //
+  // Write acknowledgements must not sit behind those fills.  MemRspPipe can
+  // consume a write acknowledgement in st0 even while its read-fill st1 is
+  // blocked, and doing so releases the WSHR which lets the escape queue drain.
+  // Route write acknowledgements directly to MemRspPipe with priority over the
+  // queued fills.  Otherwise the reserved internal-writeback WSHR can wait for
+  // an acknowledgement at the tail of memRsp_Q while the queue head is a fill
+  // waiting for that same WSHR -- increasing either queue only postpones the
+  // closed dependency cycle.
+  private val memRspQueueEntries = 8
+  val memRsp_Q = Module(new Queue(new DCacheMemRsp,entries = memRspQueueEntries,flow=false,pipe=false))
+  private val memReqQueueEntries = 32
+  require(NWshrEntry >= 2, "DataCachev2 reserves one WSHR entry for internal writeback")
+  val memReq_Q = Module(new Queue(new WshrMemReqV2,entries = memReqQueueEntries,flow=false,pipe=false))
+  val dirtyReplaceEscapeQ = Module(new Queue(new WshrMemReqV2,
+    entries = memRspQueueEntries, flow = false, pipe = false))
   val RTAB_pushedIdx_st2 = Module(new Queue(UInt(NRTABs.W),entries = 8,flow=false,pipe=false))
-  val MemReqArb = Module(new Arbiter(new WshrMemReqV2, 2))
   val CoreReqArb = Module(new Arbiter(new DCacheCoreReq, 2))
   val dirtyReplaceMemReq = Wire(new WshrMemReqV2)
   val coreWriteHitFire = coreReqPipe.io.st1_valid && coreReqPipe.io.st1_ready && coreReqPipe.io.WriteHit_st1
+  assert(!(coreWriteHitFire && memRspPipe.io.dAmemRsp_wReq_intent),
+    "DCache core write hit fired while refill owned the data SRAM write ports")
   val totalReqCnt = RegInit(0.U(64.W))
   val readReqCnt = RegInit(0.U(64.W))
   val writeReqCnt = RegInit(0.U(64.W))
@@ -167,9 +185,15 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // 导致同一条外部请求被重复注入 st0。
   // 另外：当 RTAB 仅剩 1 个空位（almost_full）且本拍 st1 仍会向 RTAB 入队时，也要拉低 ready，
   // 否则可能出现“本拍占掉最后一个空位 + 同拍再接收下一条 coreReq，下一拍该 coreReq 也要入 RTAB -> 溢出”的情况。
+  // Reserve the final slot for every resident st1 request, not only requests
+  // currently classified as RTAB-bound. Fill/MSHR state can change that
+  // classification on the next cycle; admitting an st0 RTAB hit in the prior
+  // cycle would otherwise fill the table and deadlock replay behind st1.
+  val reserveRTABSlotForSt1 =
+    ReplayTable.io.RTAB_almost_full && coreReqPipe.io.Req_st1_RTAB_reserve
   val allowIn1 =
     !ReplayTable.io.RTAB_full &&
-      !(ReplayTable.io.RTAB_almost_full && coreReqPipe.io.Req_st1_RTAB.valid) &&
+      !reserveRTABSlotForSt1 &&
       !blockCoreReq
   CoreReqArb.io.in(1).valid := io.coreReq.valid && allowIn1
   CoreReqArb.io.in(1).bits  := io.coreReq.bits
@@ -188,6 +212,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   coreReqPipe.io.reqSource              := CoreReqArb.io.out.valid && ReplayTable.io.coreReq_replay.valid
   coreReqPipe.io.Probe_tA_ready         := TagAccess.io.probeRead.ready
   coreReqPipe.io.blockCoreReq           := blockCoreReq
+  coreReqPipe.io.replaceRead_valid      := memRspPipe.io.dAReplace_rReq_valid
   // bfs4096-006 fix: refillWrite_valid 透给 coreReqPipe / RTAB 时用 intent (=memRspPipe.st1_valid)，
   // 而不是 dAmemRsp_wReq_valid (=st1_valid && st1_ready)——后者经过 st1_ready 与 coreReqPipe
   // memRsp_coreRsp.ready 形成 combinational cycle。intent 路径破环代价：fill stall 时 hit 保守 replay。
@@ -237,6 +262,10 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   ReplayTable.io.RTABReq_st0     <> coreReqPipe.io.Req_st0_RTAB
   TagAccess.io.invalidateAll     := coreReqPipe.io.invalidate_tA
   TagAccess.io.flushChoosen.get  := coreReqPipe.io.flushDirty_tA
+  // lud-001 v6 Path A (改动 3b): flush PutPart fire + clear identity 连线 CoreReqPipe → L1TagAccess
+  TagAccess.io.flushPutFire.get    := coreReqPipe.io.flushPutFire.get
+  TagAccess.io.flushClrSetIdx.get  := coreReqPipe.io.flushClrSetIdx.get
+  TagAccess.io.flushClrWayMask.get := coreReqPipe.io.flushClrWayMask.get
   // st1
   TagAccess.io.tagFromCore_st1        := coreReqPipe.io.tagFromCore_tA_st1
   TagAccess.io.probeIsWrite_st1.get       := coreReqPipe.io.coreReq_Control_st1.isWrite
@@ -262,8 +291,18 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   io.coreRsp <> coreReqPipe.io.CoreRsp
 
   // ------memRspPipe input connection------
-  memRsp_Q.io.enq <> io.memRsp
-  memRspPipe.io.memRsp <> memRsp_Q.io.deq
+  val incomingWriteAck = io.memRsp.bits.d_opcode === 0.U
+  memRsp_Q.io.enq.valid := io.memRsp.valid && !incomingWriteAck
+  memRsp_Q.io.enq.bits := io.memRsp.bits
+
+  memRspPipe.io.memRsp.valid :=
+    (io.memRsp.valid && incomingWriteAck) || memRsp_Q.io.deq.valid
+  memRspPipe.io.memRsp.bits := Mux(
+    io.memRsp.valid && incomingWriteAck, io.memRsp.bits, memRsp_Q.io.deq.bits)
+  io.memRsp.ready := Mux(
+    incomingWriteAck, memRspPipe.io.memRsp.ready, memRsp_Q.io.enq.ready)
+  memRsp_Q.io.deq.ready :=
+    memRspPipe.io.memRsp.ready && !(io.memRsp.valid && incomingWriteAck)
   memRspPipe.io.MSHRMissRspOutUCached := MshrAccess.io.UncacheRsp
   memRspPipe.io.MSHRMissRspOut    <> MshrAccess.io.missRspOut
   memRspPipe.io.SMSHRMissRspOut   <> SMshrAccess.io.missRspOut
@@ -273,7 +312,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   }
   memRspPipe.io.tAWayMask   := TagAccess.io.waymaskReplacement_st1
   memRspPipe.io.needReplace := TagAccess.io.needReplace.get
-  memRspPipe.io.memReq_ready := MemReqArb.io.in(0).ready
+  memRspPipe.io.memReq_ready := dirtyReplaceEscapeQ.io.enq.ready
 
   //mem Rsp pipe output connection
   TagAccess.io.allocateWrite      <> memRspPipe.io.tAAllocateWriteReq
@@ -291,7 +330,8 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // bfs4096-009 fix: 真实 fill commit 给 RTAB ReadMissFillWait per-entry sticky fillCommitted
   ReplayTable.io.fillCommit_valid     := memRspPipe.io.dAmemRsp_wReq_valid
   ReplayTable.io.fillCommit_blockAddr := memRspPipe.io.dAmemRsp_wReq_blockAddr
-  ReplayTable.io.pushedWSHRIdxUpdate.valid := WshrAccess.io.pushReq.valid
+  ReplayTable.io.pushedWSHRIdxUpdate.valid :=
+    WshrAccess.io.pushReq.valid && !dirtyReplaceEscapeQ.io.deq.valid
   ReplayTable.io.pushedWSHRIdxUpdate.bits.wshrIdx  := WshrAccess.io.pushedIdx
   ReplayTable.io.pushedWSHRIdxUpdate.bits.RTABIdx  := RTAB_pushedIdx_st2.io.deq.bits
 
@@ -306,30 +346,50 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // memReq_ready
 
   TagAccess.io.allocateWriteTagSRAMWValid_st1 := memRspPipe.io.dAmemRsp_wReq_valid
- TagAccess.io.allocateWriteData_st1 := get_tag(memRspPipe.io.dAmemRsp_wReq_blockAddr)
+  TagAccess.io.allocateWriteData_st1 := get_tag(memRspPipe.io.dAmemRsp_wReq_blockAddr)
   // tag access
   //mshr
-  MshrAccess.io.stage2_ready  := MemReqArb.io.in(1).ready
-  SMshrAccess.io.stage2_ready := MemReqArb.io.in(1).ready
+  // Ordinary requests and their RTAB identities form an atomic fork.  Keeping
+  // the two queues aligned is required because a later write dequeue uses the
+  // parallel RTAB entry when publishing its WSHR index.
+  val ordinaryReqReady = memReq_Q.io.enq.ready && RTAB_pushedIdx_st2.io.enq.ready
+  coreReqPipe.io.MissReq_Mem.ready := ordinaryReqReady
+  memReq_Q.io.enq.valid := coreReqPipe.io.MissReq_Mem.valid && RTAB_pushedIdx_st2.io.enq.ready
+  memReq_Q.io.enq.bits := coreReqPipe.io.MissReq_Mem.bits
+  RTAB_pushedIdx_st2.io.enq.valid := coreReqPipe.io.MissReq_Mem.valid && memReq_Q.io.enq.ready
+  RTAB_pushedIdx_st2.io.enq.bits := ReplayTable.io.RTABpushedIdx
+  MshrAccess.io.stage2_ready  := ordinaryReqReady
+  SMshrAccess.io.stage2_ready := ordinaryReqReady
 
-  // memory request arbiter
-  // in(0): 来自 MemRspPipe 的 dirty replace 写回
-  // in(1): 来自 CoreReqPipe 的 miss / uncached evict / flush / invalidate
-  // 两路统一仲裁后进入 memReq_Q，再由 st3 作为单发射缓冲送到 io.memReq。
-  MemReqArb.io.in(1) <> coreReqPipe.io.MissReq_Mem
-  MemReqArb.io.in(0).valid := memRspPipe.io.memReq_valid
-  MemReqArb.io.in(0).bits := dirtyReplaceMemReq
-  replaceMemReqFire := MemReqArb.io.in(0).fire
-  memReq_Q.io.enq <> MemReqArb.io.out
-  // todo NOT right!!
-  RTAB_pushedIdx_st2.io.enq.valid := MemReqArb.io.out.valid
-  RTAB_pushedIdx_st2.io.enq.bits  := ReplayTable.io.RTABpushedIdx
-  RTAB_pushedIdx_st2.io.deq.ready := memReq_Q.io.deq.ready
+  // Dirty replacement is a true escape path, not another producer at the
+  // tail of memReq_Q.  It must be able to bypass an ordinary write at the FIFO
+  // head which is waiting for the reserved WSHR entry.
+  dirtyReplaceEscapeQ.io.enq.valid := memRspPipe.io.memReq_valid
+  dirtyReplaceEscapeQ.io.enq.bits := dirtyReplaceMemReq
+  replaceMemReqFire := dirtyReplaceEscapeQ.io.enq.fire
+
+  val memReq_deq = Wire(Decoupled(new WshrMemReqV2))
+  val takeDirtyReplace = dirtyReplaceEscapeQ.io.deq.valid
+  memReq_deq.valid := Mux(takeDirtyReplace,
+    dirtyReplaceEscapeQ.io.deq.valid, memReq_Q.io.deq.valid)
+  memReq_deq.bits := Mux(takeDirtyReplace,
+    dirtyReplaceEscapeQ.io.deq.bits, memReq_Q.io.deq.bits)
+  dirtyReplaceEscapeQ.io.deq.ready := memReq_deq.ready && takeDirtyReplace
+  memReq_Q.io.deq.ready := memReq_deq.ready && !takeDirtyReplace
+  RTAB_pushedIdx_st2.io.deq.ready := memReq_Q.io.deq.fire
+  when(memReq_Q.io.deq.fire){
+    assert(RTAB_pushedIdx_st2.io.deq.valid,
+      "ordinary DCache request dequeued without its parallel RTAB identity")
+  }
+  when(dirtyReplaceEscapeQ.io.deq.valid && memReq_deq.fire){
+    assert(dirtyReplaceEscapeQ.io.deq.fire && !memReq_Q.io.deq.fire,
+      "dirty replacement did not take priority over the ordinary request FIFO")
+  }
   // bfs4096-001 partial-write clobber fix: 改用 PutPartialData + 字节级 mask。
   // 旧实现用 PutFullData + 全 1 mask，会让某 SM 的整行写回覆盖别的 SM 在同一
   // cacheline 不同 byte 上合法写入的内容（多 SM 共享 cacheline 时累积污染）。
   dirtyReplaceMemReq.a_opcode := TLAOp_PutPart
-  dirtyReplaceMemReq.a_param := 0.U//regular write
+  dirtyReplaceMemReq.a_param := TLAParam_InternalWriteback
   dirtyReplaceMemReq.a_source := DontCare//wait for WSHR
   // Sel 的 false 分支：hold 寄存器尚未 valid 时直接走 live 信号。
   // 同上注释——_st1 信号已是 SRAM resp 那拍的 wire，三件套都不能 RegNext。
@@ -370,17 +430,30 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // 避免从 memReq_Q.io.deq.bits 这个 live queue head 直接读取 source，造成地址 / source 串线。
   // Keep TL source aligned with the separately staged request address.
   val memReq_st3_source = Reg(UInt(io.memReq.get.bits.a_source.getWidth.W))
-  val a_op_st3 = memReq_Q.io.deq.bits.a_opcode//memReq_Q.io.deq.bits.a_opcode
+  val a_op_st3 = memReq_deq.bits.a_opcode
   val a_op_st3_isFlush = a_op_st3 === 5.U
-  val memReqIsWrite_st3 = (a_op_st3 === TLAOp_PutFull) || ((a_op_st3 === TLAOp_PutPart) && memReq_Q.io.deq.bits.a_param === 0.U)
-  val memReqIsRead_st3 = (a_op_st3 === TLAOp_Get) && memReq_Q.io.deq.bits.a_param === 0.U
+  val memReqIsWrite_st3 = (a_op_st3 === TLAOp_PutFull) ||
+    ((a_op_st3 === TLAOp_PutPart) &&
+      ((memReq_deq.bits.a_param === 0.U) ||
+       (memReq_deq.bits.a_param === TLAParam_InternalWriteback)))
+  val memReqIsRead_st3 = (a_op_st3 === TLAOp_Get) && memReq_deq.bits.a_param === 0.U
 
-  //memReq_Q.io.deq.bits.a_addr >> (WordLength - TagBits - SetIdxBits)
-  val wshrProtect = WshrAccess.io.conflict && (memReqIsWrite_st3 || memReqIsRead_st3) && memReq_Q.io.deq.valid// && io.memReq.ready
-  val cRspBlockedOrWshrFull = ((!coreReqPipe.io.st2_ready && memReq_Q.io.deq.bits.hasCoreRsp)
-    || !WshrAccess.io.pushReq.ready) && memReqIsWrite_st3
+  val wshrProtect = WshrAccess.io.conflict &&
+    (memReqIsWrite_st3 || memReqIsRead_st3) && memReq_deq.valid
+  // Ordinary core writes may occupy at most Depth-1 WSHRs.  Internal
+  // writebacks (most importantly dirty replacement) can consume the reserved
+  // final entry and therefore break a fill -> writeback -> acknowledgement
+  // dependency even under maximum store pressure.
+  val internalWrite = memReqIsWrite_st3 && !memReq_deq.bits.hasCoreRsp
+  val ordinaryWshrCapacity =
+    (WshrAccess.io.usedEntries < (NWshrEntry - 1).U) || WshrAccess.io.popReq.valid
+  val selectedWriteHasWshr = WshrAccess.io.pushReq.ready &&
+    (internalWrite || ordinaryWshrCapacity)
+  val cRspBlockedOrWshrFull =
+    ((!coreReqPipe.io.st2_ready && memReq_deq.bits.hasCoreRsp) || !selectedWriteHasWshr) &&
+      memReqIsWrite_st3
   val wshrPass = !wshrProtect && !cRspBlockedOrWshrFull
-  val PushWshrValid = wshrPass && memReq_Q.io.deq.fire && memReqIsWrite_st3
+  val PushWshrValid = wshrPass && memReq_deq.fire && memReqIsWrite_st3
   // val WshrPushPopConflict = PushWshrValid && WshrAccess.io.popReq.valid
   // val wshrPushPopConflictReg = RegNext(WshrPushPopConflict)
     val pushReqbA = Wire(UInt((paLen - dcache_BlockOffsetBits - dcache_WordOffsetBits).W))//memReq_st3_addr.get >> (dcache_WordOffsetBits+dcache_BlockOffsetBits)
@@ -390,10 +463,15 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
     pushReqbA := io.TLBRsp.get.bits.paddr  >> (dcache_WordOffsetBits+dcache_BlockOffsetBits)
   }
   else{
-     pushReqbA := memReq_Q.io.deq.bits.a_addr.get  >> (dcache_WordOffsetBits+dcache_BlockOffsetBits)
+     pushReqbA := memReq_deq.bits.a_addr.get  >> (dcache_WordOffsetBits+dcache_BlockOffsetBits)
   }
   WshrAccess.io.pushReq.valid := PushWshrValid//Mux(wshrPushPopConflictReg,true.B,Mux(WshrPushPopConflict,false.B,PushWshrValid))//wshrPass && memReq_Q.io.deq.fire() && memReqIsWrite_st3
-  coreRsp_st2_valid_from_memReq := WshrAccess.io.pushReq.valid && memReq_Q.io.deq.bits.hasCoreRsp && !memRspPipe.io.memRsp_coreRsp.valid
+  when(WshrAccess.io.pushReq.fire && !internalWrite){
+    assert((WshrAccess.io.usedEntries < (NWshrEntry - 1).U) || WshrAccess.io.popReq.valid,
+      "ordinary DCache write consumed the WSHR entry reserved for internal writeback")
+  }
+  coreRsp_st2_valid_from_memReq := WshrAccess.io.pushReq.valid &&
+    memReq_deq.bits.hasCoreRsp && !memRspPipe.io.memRsp_coreRsp.valid
   val perfCoreReqFire =
     coreReqPipe.io.perfReqFire &&
       !coreReqPipe.io.perfReqFromReplay &&
@@ -524,12 +602,12 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   }
   MMU_ENABLED match{
     case true =>{
-      memReq_Q.io.deq.ready := Mux(a_op_st3_isFlush,io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid,(waitTLB.get === 2.U) && (waitTLBnext.get === 0.U))
+      memReq_deq.ready := Mux(a_op_st3_isFlush,io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid,(waitTLB.get === 2.U) && (waitTLBnext.get === 0.U))
       waitTLBnext.get := waitTLB.get
       waitTLB.get := waitTLBnext.get
       when(waitTLB.get === 0.U){
 
-        when(memReq_Q.io.deq.valid  && !a_op_st3_isFlush && io.TLBReq.get.ready){
+        when(memReq_deq.valid  && !a_op_st3_isFlush && io.TLBReq.get.ready){
           waitTLBnext.get := 1.U
         }.otherwise{
           waitTLBnext.get := waitTLB.get
@@ -550,20 +628,20 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
         waitTLBnext.get := 0.U
       }
       io.TLBRsp.get.ready := waitTLB.get === 1.U
-      io.TLBReq.get.valid := memReq_Q.io.deq.valid && waitTLB.get === 0.U && !a_op_st3_isFlush
-      io.TLBReq.get.bits.vaddr := memReq_Q.io.deq.bits.a_addr.get
-      io.TLBReq.get.bits.asid := memReq_Q.io.deq.bits.Asid.get
+      io.TLBReq.get.valid := memReq_deq.valid && waitTLB.get === 0.U && !a_op_st3_isFlush
+      io.TLBReq.get.bits.vaddr := memReq_deq.bits.a_addr.get
+      io.TLBReq.get.bits.asid := memReq_deq.bits.Asid.get
       memReq_st3_ready_tlb.get := io.TLBReq.get.ready && waitTLB.get === 0.U
       memReq_st3_valid_tlb.get := io.TLBRsp.get.valid && waitTLB.get === 1.U
 
-      when(memReq_Q.io.deq.valid && (memReq_st3_ready_tlb.get || a_op_st3_isFlush)) {
-        memReq_st3.a_data := memReq_Q.io.deq.bits.a_data
-        memReq_st3.a_param := memReq_Q.io.deq.bits.a_param
-        memReq_st3.a_addr.get := memReq_Q.io.deq.bits.a_addr.get
-        memReq_st3.a_mask := memReq_Q.io.deq.bits.a_mask
-        memReq_st3.a_opcode := memReq_Q.io.deq.bits.a_opcode
-        memReq_st3_source := memReq_Q.io.deq.bits.a_source
-        memReq_st3.spike_info.foreach{ _ := memReq_Q.io.deq.bits.spike_info.getOrElse(0.U) }
+      when(memReq_deq.valid && (memReq_st3_ready_tlb.get || a_op_st3_isFlush)) {
+        memReq_st3.a_data := memReq_deq.bits.a_data
+        memReq_st3.a_param := memReq_deq.bits.a_param
+        memReq_st3.a_addr.get := memReq_deq.bits.a_addr.get
+        memReq_st3.a_mask := memReq_deq.bits.a_mask
+        memReq_st3.a_opcode := memReq_deq.bits.a_opcode
+        memReq_st3_source := memReq_deq.bits.a_source
+        memReq_st3.spike_info.foreach{ _ := memReq_deq.bits.spike_info.getOrElse(0.U) }
       }
       when(memReq_st3_valid_tlb.get){
         // 开 TLB 时，最终发出的地址来自这里的物理地址，而不是之前暂存的虚地址。
@@ -573,18 +651,18 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
 
     }
     case false => {
-      memReq_Q.io.deq.ready := wshrPass && io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid
-      when(wshrPass && memReq_Q.io.deq.fire) {
+      memReq_deq.ready := wshrPass && io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid
+      when(wshrPass && memReq_deq.fire) {
         // 不开 TLB 时，st3 主体字段、st3_addr、st3_source 都在 deq.fire 当拍锁存，
         // 三者描述的是同一条请求，只是输出时仍显式使用独立的 addr/source 寄存器。
-        memReq_st3.a_data := memReq_Q.io.deq.bits.a_data
-        memReq_st3.a_param := memReq_Q.io.deq.bits.a_param
-        memReq_st3.a_addr.get := memReq_Q.io.deq.bits.a_addr.get
-        memReq_st3.a_mask := memReq_Q.io.deq.bits.a_mask
-        memReq_st3.a_opcode := memReq_Q.io.deq.bits.a_opcode
-        memReq_st3_source := memReq_Q.io.deq.bits.a_source
-        memReq_st3.spike_info.foreach{ _ := memReq_Q.io.deq.bits.spike_info.getOrElse(0.U) }
-        memReq_st3_addr.get := memReq_Q.io.deq.bits.a_addr.get
+        memReq_st3.a_data := memReq_deq.bits.a_data
+        memReq_st3.a_param := memReq_deq.bits.a_param
+        memReq_st3.a_addr.get := memReq_deq.bits.a_addr.get
+        memReq_st3.a_mask := memReq_deq.bits.a_mask
+        memReq_st3.a_opcode := memReq_deq.bits.a_opcode
+        memReq_st3_source := memReq_deq.bits.a_source
+        memReq_st3.spike_info.foreach{ _ := memReq_deq.bits.spike_info.getOrElse(0.U) }
+        memReq_st3_addr.get := memReq_deq.bits.a_addr.get
       }
     }
   }
@@ -593,15 +671,15 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // FSM for TLB handle and memreq transmit
   // 0-idle 1-wait TLB resp 2-issue memreq
 
-  val memReqSetIdx_st2 = memReq_Q.io.deq.bits.a_addr.get(WordLength - TagBits -1,WordLength - TagBits - SetIdxBits)
-  when(memReqIsWrite_st3 && memReq_Q.io.deq.fire){
+  val memReqSetIdx_st2 = memReq_deq.bits.a_addr.get(WordLength - TagBits -1,WordLength - TagBits - SetIdxBits)
+  when(memReqIsWrite_st3 && memReq_deq.fire){
     // write miss 的 TL source 要等真正 deq.fire、并拿到 WSHR pushedIdx 后才能最终确定。
     memReq_st3_source := Cat("d0".U, WshrAccess.io.pushedIdx, memReqSetIdx_st2)
     //memReq_st3.a_source := Cat("d0".U, 0.U((log2Up(NMshrEntry)-log2Up(NWshrEntry)).W), WshrAccess.io.pushedIdx, coreReq_st1.setIdx)
-  }.elsewhen(memReqIsRead_st3 && memReq_Q.io.deq.fire){
+  }.elsewhen(memReqIsRead_st3 && memReq_deq.fire){
     // read miss / special miss 的 source 在入 memReq_Q 前就已确定；
     // 这里在真正 deq.fire 时锁存，保证它和当前 staged 的 addr / data 对齐。
-    memReq_st3_source := memReq_Q.io.deq.bits.a_source
+    memReq_st3_source := memReq_deq.bits.a_source
   }
 
   val coreRspFromMemReq = Wire(new DCacheCoreRsp)
@@ -610,8 +688,8 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   coreRspFromMemReq.data := DontCare
   coreRspFromMemReq.isWrite := true.B
   //st指令的regIdx对SM流水线提交级无意义，且memReq_Q没有传输该数据的通道
-  coreRspFromMemReq.instrId := memReq_Q.io.deq.bits.coreRspInstrId
-  coreRspFromMemReq.activeMask := memReq_Q.io.deq.bits.activeMask
+  coreRspFromMemReq.instrId := memReq_deq.bits.coreRspInstrId
+  coreRspFromMemReq.activeMask := memReq_deq.bits.activeMask
   // memReq(st3)
   io.memReq.get.bits := memReq_st3
   io.memReq.get.bits.a_addr.get := memReq_st3_addr.get
@@ -620,8 +698,8 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // memReq_valid 表示 st3 launch buffer 当前是否持有一条尚未从 io.memReq 发走的请求。
   // memReq_Q.io.deq.fire 和 io.memReq.get.fire 可能错拍，因此不能直接把 deq.valid 透传到 io.memReq.get.valid。
   val memReq_valid = RegInit(false.B)
-  when(memReq_Q.io.deq.fire ^ io.memReq.get.fire){
-    memReq_valid := memReq_Q.io.deq.fire
+  when(memReq_deq.fire ^ io.memReq.get.fire){
+    memReq_valid := memReq_deq.fire
   }
   io.memReq.get.valid := memReq_valid
   io.perf.totalReq := totalReqCnt

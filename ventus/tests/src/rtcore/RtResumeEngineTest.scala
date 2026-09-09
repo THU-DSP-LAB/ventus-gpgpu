@@ -21,24 +21,24 @@ class RtResumeEngineTest extends AnyFreeSpec with ChiselScalatestTester {
 
   private def initialize(dut: RtResumeEngine): Unit = {
     dut.io.request.valid.poke(false.B)
-    dut.io.privateRequest.ready.poke(true.B)
-    dut.io.privateResponse.valid.poke(false.B)
-    dut.io.privateResponse.bits.data.poke(0.U)
-    dut.io.privateResponse.bits.accessFault.poke(false.B)
-    dut.io.privateResponse.bits.isWriteAck.poke(false.B)
-    dut.io.privateResponse.bits.fragmentValid.poke(0.U)
-    dut.io.privateResponse.bits.destinationKind.poke(0.U)
-    dut.io.privateResponse.bits.ownerRequestIndex.poke(0.U)
-    dut.io.privateResponse.bits.destinationIndex.poke(0.U)
-    dut.io.globalRequest.ready.poke(true.B)
-    dut.io.globalResponse.valid.poke(false.B)
-    dut.io.globalResponse.bits.data.poke(0.U)
-    dut.io.globalResponse.bits.accessFault.poke(false.B)
-    dut.io.globalResponse.bits.isWriteAck.poke(false.B)
-    dut.io.globalResponse.bits.fragmentValid.poke(0.U)
-    dut.io.globalResponse.bits.destinationKind.poke(0.U)
-    dut.io.globalResponse.bits.ownerRequestIndex.poke(0.U)
-    dut.io.globalResponse.bits.destinationIndex.poke(0.U)
+    dut.io.memoryRequest.ready.poke(true.B)
+    dut.io.memoryResponse.valid.poke(false.B)
+    dut.io.memoryResponse.bits.data.poke(0.U)
+    dut.io.memoryResponse.bits.accessFault.poke(false.B)
+    dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+    dut.io.memoryResponse.bits.fragmentValid.poke(0.U)
+    dut.io.memoryResponse.bits.destinationKind.poke(0.U)
+    dut.io.memoryResponse.bits.ownerRequestIndex.poke(0.U)
+    dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+    dut.io.memoryRequest.ready.poke(true.B)
+    dut.io.memoryResponse.valid.poke(false.B)
+    dut.io.memoryResponse.bits.data.poke(0.U)
+    dut.io.memoryResponse.bits.accessFault.poke(false.B)
+    dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+    dut.io.memoryResponse.bits.fragmentValid.poke(0.U)
+    dut.io.memoryResponse.bits.destinationKind.poke(0.U)
+    dut.io.memoryResponse.bits.ownerRequestIndex.poke(0.U)
+    dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
     dut.io.offer.ready.poke(false.B)
     dut.io.protocolFault.ready.poke(true.B)
   }
@@ -62,43 +62,48 @@ class RtResumeEngineTest extends AnyFreeSpec with ChiselScalatestTester {
 
   private def respondPrivate(dut: RtResumeEngine, data: BigInt,
                              accessFault: Boolean = false): Unit = {
-    dut.io.privateRequest.valid.expect(true.B)
-    dut.io.privateRequest.bits.blockAddress.expect("h1180".U)
-    dut.io.privateRequest.bits.fragmentValid.expect("b0010".U)
-    dut.io.privateRequest.bits.destinationKind.expect(RtMemDestinationKind.Resume)
+    dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(0.U)
+    dut.io.memoryRequest.bits.blockAddress.expect("h1180".U)
+    dut.io.memoryRequest.bits.fragmentValid.expect("b0010".U)
+    dut.io.memoryRequest.bits.destinationKind.expect(RtMemDestinationKind.Resume)
     dut.clock.step()
-    dut.io.privateResponse.bits.data.poke(data.U)
-    dut.io.privateResponse.bits.accessFault.poke(accessFault.B)
-    dut.io.privateResponse.bits.isWriteAck.poke(false.B)
-    dut.io.privateResponse.bits.fragmentValid.poke("b0010".U)
-    dut.io.privateResponse.bits.destinationKind.poke(RtMemDestinationKind.Resume)
-    dut.io.privateResponse.bits.ownerRequestIndex.poke(5.U)
-    dut.io.privateResponse.bits.destinationIndex.poke(0.U)
-    dut.io.privateResponse.valid.poke(true.B)
-    dut.io.privateResponse.ready.expect(true.B)
+    dut.io.memoryResponse.bits.data.poke(data.U)
+    dut.io.memoryResponse.bits.accessFault.poke(accessFault.B)
+    dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+    dut.io.memoryResponse.bits.fragmentValid.poke("b0010".U)
+    dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Resume)
+    dut.io.memoryResponse.bits.ownerRequestIndex.poke(5.U)
+    dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+    dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+      dut.io.memoryResponse.valid.poke(true.B)
+    dut.io.memoryResponse.ready.expect(true.B)
     dut.clock.step()
-    dut.io.privateResponse.valid.poke(false.B)
+    dut.io.memoryResponse.valid.poke(false.B)
   }
 
   private def respondGlobal(dut: RtResumeEngine, index: Int, data: BigInt): Unit = {
-    dut.io.globalRequest.valid.expect(true.B)
+    dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(1.U)
     val fragment = if (index == 0) 8 else 4
-    dut.io.globalRequest.bits.blockAddress.expect(
+    dut.io.memoryRequest.bits.blockAddress.expect(
       (if (index == 0) "h2000".U else "h2080".U))
-    dut.io.globalRequest.bits.fragmentValid.expect(fragment.U)
-    dut.io.globalRequest.bits.destinationIndex.expect(index.U)
+    dut.io.memoryRequest.bits.fragmentValid.expect(fragment.U)
+    dut.io.memoryRequest.bits.destinationIndex.expect(index.U)
     dut.clock.step()
-    dut.io.globalResponse.bits.data.poke(data.U)
-    dut.io.globalResponse.bits.accessFault.poke(false.B)
-    dut.io.globalResponse.bits.isWriteAck.poke(false.B)
-    dut.io.globalResponse.bits.fragmentValid.poke(fragment.U)
-    dut.io.globalResponse.bits.destinationKind.poke(RtMemDestinationKind.Resume)
-    dut.io.globalResponse.bits.ownerRequestIndex.poke(5.U)
-    dut.io.globalResponse.bits.destinationIndex.poke(index.U)
-    dut.io.globalResponse.valid.poke(true.B)
-    dut.io.globalResponse.ready.expect(true.B)
+    dut.io.memoryResponse.bits.data.poke(data.U)
+    dut.io.memoryResponse.bits.accessFault.poke(false.B)
+    dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+    dut.io.memoryResponse.bits.fragmentValid.poke(fragment.U)
+    dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Resume)
+    dut.io.memoryResponse.bits.ownerRequestIndex.poke(5.U)
+    dut.io.memoryResponse.bits.destinationIndex.poke(index.U)
+    dut.io.memoryResponse.bits.operandRole.poke(
+      if (index == 0) RtMemOperandRole.ResumeS3 else RtMemOperandRole.ResumeS6)
+      dut.io.memoryResponse.valid.poke(true.B)
+    dut.io.memoryResponse.ready.expect(true.B)
     dut.clock.step()
-    dut.io.globalResponse.valid.poke(false.B)
+    dut.io.memoryResponse.valid.poke(false.B)
   }
 
   private def acquire(dut: RtResumeEngine, effect: Int, returnedT: BigInt,
@@ -110,6 +115,51 @@ class RtResumeEngineTest extends AnyFreeSpec with ChiselScalatestTester {
     var s6 = word(0, 0x40, returnedT)
     s6 = word(s6, 0x58, if (formalCommitted) BigInt(1) << 25 else 0)
     respondGlobal(dut, 1, s6)
+    // Callback decoding is materialized in a dedicated output register before
+    // the offer is exposed to Result Commit.
+    dut.io.offer.valid.expect(false.B)
+    dut.clock.step()
+    dut.io.offer.valid.expect(true.B)
+  }
+
+  private def offerSnapshot(dut: RtResumeEngine): Seq[BigInt] = {
+    val offer = dut.io.offer.bits
+    Seq(
+      offer.header.requestControlIndex.peek().litValue,
+      offer.header.producerKind.peek().litValue,
+      offer.header.resultKind.peek().litValue,
+      offer.header.transitionKind.peek().litValue,
+      offer.header.stackControlNext.peek().litValue,
+      offer.header.slotClassUpdateMask.peek().litValue,
+      offer.header.readyTargetNext.peek().litValue,
+      offer.header.privateUpdateKind.peek().litValue,
+      if (offer.header.boundaryFactsValid.peek().litToBoolean) BigInt(1) else BigInt(0)
+    ) ++ offer.header.slotClassUpdateData.map(_.peek().litValue) ++ Seq(
+      offer.privateDelta.fragmentValid.peek().litValue,
+      offer.privateDelta.byteMask.peek().litValue,
+      offer.privateDelta.data.peek().litValue,
+      offer.boundaryProjection.kind.peek().litValue,
+      offer.boundaryProjection.primitive.hitTBits.peek().litValue,
+      offer.boundaryProjection.primitive.baryUBits.peek().litValue,
+      offer.boundaryProjection.primitive.baryVBits.peek().litValue,
+      offer.boundaryProjection.primitive.instanceMetadataRef.peek().litValue,
+      offer.boundaryProjection.primitive.primitiveRef.peek().litValue,
+      offer.boundaryProjection.primitive.instanceSbtContribution.peek().litValue,
+      offer.boundaryProjection.primitive.geometryIndex.peek().litValue,
+      offer.boundaryProjection.primitive.primitiveIndex.peek().litValue,
+      offer.boundaryProjection.primitive.instanceIndex.peek().litValue,
+      offer.boundaryProjection.primitive.instanceCustomIndex.peek().litValue,
+      offer.boundaryProjection.primitive.hitKind.peek().litValue,
+      offer.boundaryProjection.primitive.policyFlags.peek().litValue,
+      offer.boundaryProjection.primitive.boundaryRayTmaxBits.peek().litValue,
+      offer.boundaryProjection.faultProducerKind.peek().litValue,
+      offer.boundaryProjection.faultResultKind.peek().litValue,
+      offer.boundaryProjection.faultClass.peek().litValue,
+      offer.boundaryProjection.faultOffendingReference.peek().litValue,
+      offer.boundaryProjection.faultDetail.peek().litValue,
+      offer.compactResult.peek().litValue,
+      offer.faultClass.peek().litValue
+    )
   }
 
   "accepted callback updates hot tmax and continues at the remaining frontier" in {
@@ -181,6 +231,28 @@ class RtResumeEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.offer.bits.boundaryProjection.kind.expect(RtBoundaryProjectionKind.Fault)
       dut.io.offer.bits.boundaryProjection.faultClass.expect(7.U)
       dut.io.offer.bits.boundaryProjection.faultDetail.expect(2.U)
+    }
+  }
+
+  "materialized offer remains stable while Result Commit is backpressured" in {
+    test(new RtResumeEngine(params, destinationIndexBits = 3)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+      issue(dut, 1 | (2 << 3) | (1 << 9) | (3 << 10))
+      acquire(dut, effect = 1, returnedT = BigInt("40a00000", 16),
+        formalCommitted = true, hot = BigInt("0000c055", 16))
+
+      val heldOffer = offerSnapshot(dut)
+      for (cycle <- 0 until 3) {
+        dut.io.offer.valid.expect(true.B)
+        assert(offerSnapshot(dut) == heldOffer,
+          s"registered Resume offer changed under backpressure at cycle $cycle")
+        dut.clock.step()
+      }
+      dut.io.offer.ready.poke(true.B)
+      dut.io.offer.valid.expect(true.B)
+      dut.clock.step()
+      dut.io.offer.valid.expect(false.B)
     }
   }
 }

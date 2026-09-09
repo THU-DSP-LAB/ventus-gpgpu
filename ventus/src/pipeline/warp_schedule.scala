@@ -28,7 +28,6 @@ class warp_scheduler extends Module{
     val warp_control=Flipped(DecoupledIO(new warpSchedulerExeData)) //engprg and barrier
     val issued_warp=Flipped(Valid(UInt(depth_warp.W))) //not use
     val scoreboard_busy=Input(UInt(num_warp.W)) //scoreboard race
-    val exe_busy=Input(UInt(num_warp.W)) //exe race
     //val pc_icache_ready=Input(Vec(num_warp,Bool()))
     val pc_ibuffer_ready=Input(Vec(num_warp,UInt(depth_ibuffer.W))) //ibuffer ready
     val asid =  if(MMU_ENABLED) Some(Output(UInt(KNL_ASID_WIDTH.W))) else None // 2ibuffer
@@ -180,7 +179,7 @@ class warp_scheduler extends Module{
 
 
   warp_active:=(warp_active | ((1.U<<io.warpReq.bits.wid).asUInt&Fill(num_warp,io.warpReq.fire))) & (~( Fill(num_warp,warp_end)&(1.U<<warp_end_id).asUInt )).asUInt
-  val warp_ready=(~(warp_bar_data | io.scoreboard_busy | io.exe_busy | (~warp_active).asUInt)).asUInt
+  val warp_ready=(~(warp_bar_data | io.scoreboard_busy | (~warp_active).asUInt)).asUInt
   io.warp_ready:=warp_ready
   io.barrier_busy := warp_bar_data
   for (i<- num_warp-1 to 0 by -1){

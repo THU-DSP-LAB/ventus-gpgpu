@@ -22,16 +22,14 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
 
   val io = IO(new Bundle {
     val request = Flipped(Decoupled(new RtResumeRequest(params)))
-    val privateRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val privateResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
-    val globalRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val globalResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+    val memoryRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
+    val memoryResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
     val offer = Decoupled(new RtTransitionOffer(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
   })
 
   private val Seq(idle, issuePrivate, waitPrivate, issueS3, waitS3,
-    issueS6, waitS6, output) = Enum(8)
+    issueS6, waitS6, prepareOutput, output) = Enum(9)
   private val state = RegInit(idle)
   private val held = Reg(new RtResumeRequest(params))
   private val privateLine = Reg(UInt(1024.W))
@@ -39,6 +37,7 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
   private val s6Line = Reg(UInt(1024.W))
   private val accessFault = RegInit(false.B)
   private val offendingAddress = Reg(UInt(32.W))
+  private val preparedOffer = Reg(new RtTransitionOffer(params))
 
   private val faultValid = RegInit(false.B)
   private val fault = Reg(new RtProtocolFault(params.widths))
@@ -72,43 +71,39 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
   private val s3Fragment = s3Address(6, 5)
   private val s6Fragment = s6Address(6, 5)
 
-  io.privateRequest.valid := state === issuePrivate && !faultValid
-  io.privateRequest.bits := 0.U.asTypeOf(io.privateRequest.bits)
-  io.privateRequest.bits.blockAddress := held.control.privateSlotAddress
-  io.privateRequest.bits.fragmentValid := "b0010".U
-  io.privateRequest.bits.destinationKind := RtMemDestinationKind.Resume
-  io.privateRequest.bits.ownerRequestIndex := held.requestControlIndex
-  io.privateRequest.bits.destinationIndex := 0.U
-  when(io.privateRequest.fire) { state := waitPrivate }
-
-  io.globalRequest.valid := (state === issueS3 || state === issueS6) && !faultValid
-  io.globalRequest.bits := 0.U.asTypeOf(io.globalRequest.bits)
-  io.globalRequest.bits.blockAddress := Mux(state === issueS3,
-    s3Address & "hffffff80".U, s6Address & "hffffff80".U)
-  io.globalRequest.bits.fragmentValid := Mux(state === issueS3,
-    (1.U(4.W) << s3Fragment)(3, 0),
-    (1.U(4.W) << s6Fragment)(3, 0))
-  io.globalRequest.bits.destinationKind := RtMemDestinationKind.Resume
-  io.globalRequest.bits.ownerRequestIndex := held.requestControlIndex
-  io.globalRequest.bits.destinationIndex := Mux(state === issueS3, 0.U, 1.U)
-  when(io.globalRequest.fire) {
-    state := Mux(state === issueS3, waitS3, waitS6)
+  val rayRequest = state === issuePrivate
+  io.memoryRequest.valid := (rayRequest || state === issueS3 || state === issueS6) && !faultValid
+  io.memoryRequest.bits := 0.U.asTypeOf(io.memoryRequest.bits)
+  io.memoryRequest.bits.accessKind := Mux(rayRequest, RtMemAccessKind.Shared, RtMemAccessKind.Global)
+  io.memoryRequest.bits.operandRole := Mux(rayRequest, RtMemOperandRole.RayState,
+    Mux(state === issueS3, RtMemOperandRole.ResumeS3, RtMemOperandRole.ResumeS6))
+  io.memoryRequest.bits.blockAddress := Mux(rayRequest, held.control.privateSlotAddress,
+    Mux(state === issueS3, s3Address & "hffffff80".U, s6Address & "hffffff80".U))
+  io.memoryRequest.bits.fragmentValid := Mux(rayRequest, "b0010".U,
+    Mux(state === issueS3, (1.U(4.W) << s3Fragment)(3, 0),
+      (1.U(4.W) << s6Fragment)(3, 0)))
+  io.memoryRequest.bits.destinationKind := RtMemDestinationKind.Resume
+  io.memoryRequest.bits.ownerRequestIndex := held.requestControlIndex
+  io.memoryRequest.bits.destinationIndex := Mux(state === issueS6, 1.U, 0.U)
+  when(io.memoryRequest.fire) {
+    state := Mux(rayRequest, waitPrivate, Mux(state === issueS3, waitS3, waitS6))
   }
+  io.memoryResponse.ready := (state === waitPrivate || state === waitS3 || state === waitS6) && !faultValid
 
   private val privateResponseMatches =
-    io.privateResponse.bits.destinationKind === RtMemDestinationKind.Resume &&
-      io.privateResponse.bits.ownerRequestIndex === held.requestControlIndex &&
-      io.privateResponse.bits.destinationIndex === 0.U &&
-      io.privateResponse.bits.fragmentValid === "b0010".U &&
-      !io.privateResponse.bits.isWriteAck
-  io.privateResponse.ready := state === waitPrivate && !faultValid
-  when(io.privateResponse.fire) {
+    io.memoryResponse.bits.operandRole === RtMemOperandRole.RayState &&
+    io.memoryResponse.bits.destinationKind === RtMemDestinationKind.Resume &&
+      io.memoryResponse.bits.ownerRequestIndex === held.requestControlIndex &&
+      io.memoryResponse.bits.destinationIndex === 0.U &&
+      io.memoryResponse.bits.fragmentValid === "b0010".U &&
+      !io.memoryResponse.bits.isWriteAck
+  when(io.memoryResponse.fire && state === waitPrivate) {
     when(!privateResponseMatches) {
       recordProtocolFault()
       state := idle
     }.otherwise {
-      privateLine := io.privateResponse.bits.data
-      when(io.privateResponse.bits.accessFault) {
+      privateLine := io.memoryResponse.bits.data
+      when(io.memoryResponse.bits.accessFault) {
         accessFault := true.B
         offendingAddress := held.control.privateSlotAddress
       }
@@ -122,30 +117,30 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
     (1.U(4.W) << s6Fragment)(3, 0))
   private val expectedGlobalIndex = Mux(waitingS3, 0.U, 1.U)
   private val globalResponseMatches =
-    io.globalResponse.bits.destinationKind === RtMemDestinationKind.Resume &&
-      io.globalResponse.bits.ownerRequestIndex === held.requestControlIndex &&
-      io.globalResponse.bits.destinationIndex === expectedGlobalIndex &&
-      io.globalResponse.bits.fragmentValid === expectedGlobalFragment &&
-      !io.globalResponse.bits.isWriteAck
-  io.globalResponse.ready := (state === waitS3 || state === waitS6) && !faultValid
-  when(io.globalResponse.fire) {
+    io.memoryResponse.bits.operandRole === Mux(waitingS3, RtMemOperandRole.ResumeS3, RtMemOperandRole.ResumeS6) &&
+    io.memoryResponse.bits.destinationKind === RtMemDestinationKind.Resume &&
+      io.memoryResponse.bits.ownerRequestIndex === held.requestControlIndex &&
+      io.memoryResponse.bits.destinationIndex === expectedGlobalIndex &&
+      io.memoryResponse.bits.fragmentValid === expectedGlobalFragment &&
+      !io.memoryResponse.bits.isWriteAck
+  when(io.memoryResponse.fire && (state === waitS3 || state === waitS6)) {
     when(!globalResponseMatches) {
       recordProtocolFault()
       state := idle
     }.elsewhen(waitingS3) {
-      s3Line := io.globalResponse.bits.data
-      when(io.globalResponse.bits.accessFault) {
+      s3Line := io.memoryResponse.bits.data
+      when(io.memoryResponse.bits.accessFault) {
         accessFault := true.B
         offendingAddress := s3Address
       }
       state := issueS6
     }.otherwise {
-      s6Line := io.globalResponse.bits.data
-      when(io.globalResponse.bits.accessFault) {
+      s6Line := io.memoryResponse.bits.data
+      when(io.memoryResponse.bits.accessFault) {
         accessFault := true.B
         offendingAddress := s6Address
       }
-      state := output
+      state := prepareOutput
     }
   }
 
@@ -214,7 +209,6 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
     offer.privateDelta := 0.U.asTypeOf(offer.privateDelta)
     offer.header.boundaryFactsValid := true.B
     offer.boundaryProjection.kind := RtBoundaryProjectionKind.Fault
-    offer.boundaryProjection.pdsBaseAddress := held.pdsAddress
     offer.boundaryProjection.faultProducerKind := RtProducerKind.Stack
     offer.boundaryProjection.faultResultKind := RtResultKind.FaultValue.U
     offer.boundaryProjection.faultClass := Mux(accessFault, 4.U, 7.U)
@@ -225,8 +219,17 @@ class RtResumeEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
     offer.faultClass := Mux(accessFault, 4.U, 7.U)
   }
 
+  // Resume decoding includes PDS-indexed extraction, callback validation and
+  // typed fault construction.  Materialize the complete offer before exposing
+  // it to Result Commit so that its ingress arbitration and wide-entry write
+  // cannot remain on the same cycle's combinational path.
+  when(state === prepareOutput) {
+    preparedOffer := offer
+    state := output
+  }
+
   io.offer.valid := state === output && !faultValid
-  io.offer.bits := offer
+  io.offer.bits := preparedOffer
   when(io.offer.fire) {
     accessFault := false.B
     state := idle

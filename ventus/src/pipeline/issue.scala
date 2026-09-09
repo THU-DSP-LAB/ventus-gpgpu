@@ -35,6 +35,7 @@ class warpSchedulerExeData extends Bundle{
 class csrExeData extends Bundle{
   val ctrl=new CtrlSigs()
   val in1=UInt(xLen.W)
+  val mask=Vec(num_thread,Bool())
 }
 
 class Issue extends Module{
@@ -85,6 +86,7 @@ class Issue extends Module{
   io.out_warpscheduler.bits.ctrl:=inputBuf.bits.ctrl
   io.out_CSR.bits.ctrl:=inputBuf.bits.ctrl
   io.out_CSR.bits.in1:=inputBuf.bits.in1(0)
+  io.out_CSR.bits.mask:=inputBuf.bits.mask
 
   io.out_TC.valid:=false.B
   io.out_RT.valid:=false.B
@@ -293,6 +295,7 @@ class IssueV2 extends Module {
     arb_LSU.io.in(i).bits := inputBuf(i).bits
     arb_CSR.io.in(i).bits.ctrl := inputBuf(i).bits.ctrl
     arb_CSR.io.in(i).bits.in1 := inputBuf(i).bits.in1(0)
+    arb_CSR.io.in(i).bits.mask := inputBuf(i).bits.mask
     arb_warpscheduler.io.in(i).bits.ctrl := inputBuf(i).bits.ctrl
     arb_sALU.io.in(i).bits.in1 := inputBuf(i).bits.in1(0)
     arb_sALU.io.in(i).bits.in2 := inputBuf(i).bits.in2(0)

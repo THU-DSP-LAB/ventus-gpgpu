@@ -32,6 +32,13 @@ class MSHRv2 extends Module{
   val tag = Mem(lsu_nMshrEntry, UInt((io.from_addr.bits.tag.getWidth).W))
   //val targetMask = RegInit(VecInit(Seq.fill(lsu_nMshrEntry)(0.U(num_thread.W))))
   val currentMask = RegInit(VecInit(Seq.fill(lsu_nMshrEntry)(0.U(num_thread.W)))) // 0: complete
+  // RT responses have already been demultiplexed at the memory boundary.
+  // Keep the ordinary LSU array index narrow; the cache core tag is wider.
+  val responseEntry = io.from_dcache.bits.instrId(log2Up(lsu_nMshrEntry) - 1, 0)
+  when(io.from_dcache.fire) {
+    assert(io.from_dcache.bits.instrId < lsu_nMshrEntry.U,
+      "non-LSU requester reached the ordinary LSU MSHR")
+  }
   val inv_activeMask = VecInit(io.from_dcache.bits.activeMask.map(!_)).asUInt
   val used = RegInit(0.U(lsu_nMshrEntry.W))
   val complete = VecInit(currentMask.map{_===0.U}).asUInt & used
@@ -50,7 +57,7 @@ class MSHRv2 extends Module{
     when(io.from_dcache.fire){
       when(io.from_addr.fire){
         state := s_add
-      }.elsewhen(io.to_pipe.ready && currentMask(io.from_dcache.bits.instrId)===io.from_dcache.bits.activeMask.asUInt){
+      }.elsewhen(io.to_pipe.ready && currentMask(responseEntry)===io.from_dcache.bits.activeMask.asUInt){
         state := s_out
       }.otherwise{state := s_idle}
     }.elsewhen(complete.orR&&io.to_pipe.ready){
@@ -67,8 +74,8 @@ class MSHRv2 extends Module{
   switch(state){
     is(s_idle){
       when(io.from_dcache.fire){ // deal with update request immediately
-        data.write(io.from_dcache.bits.instrId, io.from_dcache.bits.data, io.from_dcache.bits.activeMask) // data update
-        currentMask(io.from_dcache.bits.instrId) := currentMask(io.from_dcache.bits.instrId) & inv_activeMask // mask update
+        data.write(responseEntry, io.from_dcache.bits.data, io.from_dcache.bits.activeMask) // data update
+        currentMask(responseEntry) := currentMask(responseEntry) & inv_activeMask // mask update
         when(io.from_addr.fire){reg_req := io.from_addr.bits.tag} // both input valid: save the add request, and deal with it in the next cycle
       }.elsewhen(io.from_addr.fire){// deal with add request immediately
         used := used.bitSet(valid_entry, true.B) // set MSHR entry used

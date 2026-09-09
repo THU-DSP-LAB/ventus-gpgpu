@@ -49,17 +49,23 @@ class RtShaderCoreAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.faultToWarp.ready.poke(false.B)
   }
 
-  private def acceptTraverse(dut: RtShaderCoreAdapter): Unit = {
+  private def acceptTraverse(
+    dut: RtShaderCoreAdapter,
+    warp: Int = 1,
+    destination: Int = 7,
+    pc: Int = 0x80
+  ): Unit = {
     dut.io.in.bits.ctrl.rt_cmd.poke(RtDecodeCmd.Traverse)
-    dut.io.in.bits.ctrl.wid.poke(1.U)
-    dut.io.in.bits.ctrl.reg_idxw.poke(7.U)
-    dut.io.in.bits.ctrl.pc.poke("h80".U)
+    dut.io.in.bits.ctrl.wid.poke(warp.U)
+    dut.io.in.bits.ctrl.reg_idxw.poke(destination.U)
+    dut.io.in.bits.ctrl.pc.poke(pc.U)
     dut.io.in.bits.mask(0).poke(true.B)
     dut.io.in.bits.mask(9).poke(true.B)
-    dut.io.in.bits.in1(0).poke("h8000".U)
-    dut.io.in.bits.in1(9).poke("h8900".U)
-    dut.io.in.bits.in2(0).poke("h1000".U)
-    dut.io.in.bits.in2(9).poke("h1480".U)
+    // Current LLVM encoding: private is vs1/in1 and PDS is vs2/in2.
+    dut.io.in.bits.in1(0).poke("h1000".U)
+    dut.io.in.bits.in1(9).poke("h1480".U)
+    dut.io.in.bits.in2(0).poke("h8000".U)
+    dut.io.in.bits.in2(9).poke("h8900".U)
     dut.io.in.valid.poke(true.B)
     dut.io.in.ready.expect(true.B)
     dut.clock.step()
@@ -104,7 +110,16 @@ class RtShaderCoreAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.issueLaneBeat.ready.poke(false.B)
       dut.clock.step(2)
 
-      dut.io.hardOpBusyMask.expect("h02".U)
+      // Packet ownership has moved to the frontend, so another warp can enter
+      // the shared packetizer before warp 1 completes.
+      for (lane <- 0 until num_thread)
+        dut.io.in.bits.mask(lane).poke(false.B)
+      acceptTraverse(dut, warp = 2, destination = 8, pc = 0x84)
+      dut.io.issueHeader.valid.expect(true.B)
+      dut.io.issueHeader.bits.hardwareWarpId.expect(2.U)
+
+      // A completion is routed by its own identity even while `held` contains
+      // warp 2's packet.
       dut.io.traverseWriteback.bits.hardwareWarpId.poke(1.U)
       dut.io.traverseWriteback.bits.destinationVreg.poke(7.U)
       dut.io.traverseWriteback.bits.writeMask.poke((BigInt(1) | (BigInt(1) << 9)).U)
@@ -123,8 +138,30 @@ class RtShaderCoreAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step()
       dut.io.traverseWriteback.valid.poke(false.B)
       dut.io.vectorWriteback.ready.poke(false.B)
-      dut.io.hardOpBusyMask.expect(0.U)
+    }
+  }
+
+  "packet drain admits the same warp without waiting for traversal completion" in {
+    test(new RtShaderCoreAdapter(params)) { dut =>
+      initialize(dut)
+      dut.io.issueHeader.ready.poke(true.B)
+      dut.io.issueLaneBeat.ready.poke(true.B)
+      dut.clock.step()
+
+      acceptTraverse(dut, warp = 1, destination = 7, pc = 0x80)
+
+      // Drain the complete header/PDS/private packet without supplying a
+      // traversal completion.  The packetizer, unlike the scoreboard, owns
+      // only this bounded transfer lifetime.
+      dut.clock.step(12)
+
+      // The adapter has no traversal-completion lifetime state.  Compiler
+      // ordering plus the destination scoreboard keeps completion-sensitive
+      // operations behind the verified frontier, while independent prefix
+      // instructions remain free to issue.
       dut.io.in.bits.ctrl.rt_cmd.poke(RtDecodeCmd.Traverse)
+      dut.io.in.bits.ctrl.wid.poke(1.U)
+      dut.io.in.valid.poke(true.B)
       dut.io.in.ready.expect(true.B)
     }
   }

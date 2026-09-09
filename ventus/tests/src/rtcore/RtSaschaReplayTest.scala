@@ -1,0 +1,455 @@
+/*
+ * Copyright (c) 2026 International Innovation Center of Tsinghua University, Shanghai
+ * Ventus is licensed under Mulan PSL v2.
+ */
+package play.rtcore
+
+import chisel3._
+import chiseltest._
+import org.scalatest.freespec.AnyFreeSpec
+import rtcore._
+
+import scala.collection.mutable
+import scala.io.Source
+
+private object RtSpikeReplayCapture {
+  final case class Lane(pdsAddress: BigInt, privateAddress: BigInt)
+  final case class CommittedWrite(lane: Int, address: BigInt, value: BigInt)
+  final case class Packet(
+    privatePort: Boolean,
+    write: Boolean,
+    blockAddress: BigInt,
+    data: BigInt,
+    byteMask: BigInt,
+    fragmentValid: BigInt,
+    destinationKind: BigInt)
+  final case class Command(
+    id: Long,
+    hardwareWarpId: BigInt,
+    issueMask: BigInt,
+    lanes: Map[Int, Lane],
+    initialBlocks: Map[BigInt, BigInt],
+    finalWrites: Map[BigInt, BigInt],
+    committedWrites: Seq[CommittedWrite],
+    results: Map[Int, BigInt],
+    readCount: Long,
+    writeCount: Long)
+
+  def load(path: String, selectedCommand: Long): Command = {
+    var hardwareWarpId: Option[BigInt] = None
+    var issueMask: Option[BigInt] = None
+    val lanes = mutable.Map.empty[Int, Lane]
+    val blocks = mutable.Map.empty[BigInt, BigInt]
+    val finalWrites = mutable.Map.empty[BigInt, BigInt]
+    val committedWrites = mutable.ArrayBuffer.empty[CommittedWrite]
+    val results = mutable.Map.empty[Int, BigInt]
+    var readCount = 0L
+    var writeCount = 0L
+    var sawHeader = false
+    var sawEnd = false
+
+    val source = Source.fromFile(path)
+    try {
+      val lines = source.getLines()
+      require(lines.hasNext && Set("VENTUS_RT_REPLAY_V3", "VENTUS_RT_REPLAY_V4")
+        .contains(lines.next()),
+        s"$path is not a Ventus RT replay V3/V4 capture")
+      sawHeader = true
+      lines.foreach { line =>
+        val fields = line.split(' ')
+        if (fields.length >= 2 && fields(1).toLong == selectedCommand) {
+          fields(0) match {
+            case "T" =>
+              require(fields.length == 4, s"malformed replay T record: $line")
+              hardwareWarpId = Some(BigInt(fields(2)))
+              issueMask = Some(BigInt(fields(3), 16))
+            case "L" =>
+              require(fields.length == 5, s"malformed replay L record: $line")
+              lanes(fields(2).toInt) = Lane(
+                BigInt(fields(3), 16), BigInt(fields(4), 16))
+            case "B" =>
+              require(fields.length == 4 && fields(3).length == 256,
+                s"malformed replay B record: ${line.take(96)}")
+              blocks(BigInt(fields(2), 16)) = BigInt(fields(3), 16)
+            case "F" =>
+              require(fields.length == 4, s"malformed replay F record: $line")
+              finalWrites(BigInt(fields(2), 16)) = BigInt(fields(3), 16)
+            case "W" =>
+              require(fields.length == 5, s"malformed replay W record: $line")
+              committedWrites += CommittedWrite(
+                fields(2).toInt, BigInt(fields(3), 16), BigInt(fields(4), 16))
+            case "O" =>
+              require(fields.length == 4, s"malformed replay O record: $line")
+              results(fields(2).toInt) = BigInt(fields(3), 16)
+            case "E" =>
+              require(fields.length == 6, s"malformed replay E record: $line")
+              readCount = fields(2).toLong
+              writeCount = fields(3).toLong
+              require(fields(4).toInt == blocks.size,
+                s"replay block count disagrees for command $selectedCommand")
+              require(fields(5).toInt == finalWrites.size,
+                s"replay final-write count disagrees for command $selectedCommand")
+              sawEnd = true
+            case other =>
+              throw new IllegalArgumentException(s"unknown replay record $other")
+          }
+        }
+      }
+    } finally {
+      source.close()
+    }
+
+    require(sawHeader && sawEnd && hardwareWarpId.nonEmpty && issueMask.nonEmpty,
+      s"replay command $selectedCommand was not complete in $path")
+    require(lanes.keySet == results.keySet,
+      s"replay lane/result masks disagree for command $selectedCommand")
+    Command(selectedCommand, hardwareWarpId.get, issueMask.get, lanes.toMap,
+      blocks.toMap, finalWrites.toMap, committedWrites.toSeq, results.toMap,
+      readCount, writeCount)
+  }
+}
+
+/** Optional real-workload gate.  Set VENTUS_RT_RTL_REPLAY to a V3/V4 capture
+  * emitted by the hardware-worktree Spike.  By default the selected command
+  * runs to terminal writeback; VENTUS_RT_RTL_REPLAY_MAX_PACKETS=N turns it
+  * into a bounded prefix smoke suitable for fast fault localization.
+  */
+class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
+  private val params = RtCoreParams(
+    requestEntryCount = 8,
+    warpCount = 4,
+    laneCount = 32,
+    issueLanesPerBeat = 4,
+    bankCount = 4,
+    boundaryEntryCount = 4,
+    forwardSlotCount = 4)
+  private val schedulers = RtTargetSchedulerSetParams(params, 4, 4, 4, 4)
+
+  private def initialize(
+    dut: RtProductionCore,
+    commands: Seq[RtSpikeReplayCapture.Command]
+  ): Unit = {
+    val privateRanges = commands.groupBy(_.hardwareWarpId).map {
+      case (warp, warpCommands) =>
+        val blocks = warpCommands.flatMap(_.lanes.values)
+          .map(_.privateAddress & ~BigInt(0x7f))
+        warp -> (blocks.min, blocks.max + 0x80)
+    }
+    dut.io.issueHeader.valid.poke(false.B)
+    dut.io.issueHeader.bits.operation.poke(0.U)
+    dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+    dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+    dut.io.issueHeader.bits.issuePc.poke(0.U)
+    dut.io.issueHeader.bits.activeLaneMask.poke(0.U)
+    dut.io.issueLaneBeat.valid.poke(false.B)
+    dut.io.issueLaneBeat.bits.addressKind.poke(0.U)
+    dut.io.issueLaneBeat.bits.beatIndex.poke(0.U)
+    dut.io.issueLaneBeat.bits.laneValid.poke(0.U)
+    for (lane <- 0 until params.issueLanesPerBeat)
+      dut.io.issueLaneBeat.bits.address(lane).poke(0.U)
+    for (warp <- 0 until params.warpCount) {
+      val range = privateRanges.get(BigInt(warp))
+      dut.io.fenceReady(warp).poke(true.B)
+      dut.io.placementValid(warp).poke(range.nonEmpty.B)
+      dut.io.privateRegionBase(warp).poke(
+        range.map(_._1).getOrElse(BigInt(0)).U)
+      dut.io.privateRegionLimit(warp).poke(
+        range.map(_._2).getOrElse(BigInt(0)).U)
+    }
+    dut.io.memoryRequest.ready.poke(false.B)
+    dut.io.memoryResponse.valid.poke(false.B)
+    dut.io.memoryResponse.bits.data.poke(0.U)
+    dut.io.memoryResponse.bits.accessFault.poke(false.B)
+    dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+    dut.io.memoryResponse.bits.fragmentValid.poke(0.U)
+    dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+    dut.io.memoryResponse.bits.ownerRequestIndex.poke(0.U)
+    dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+    dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+    dut.io.traverseWriteback.ready.poke(false.B)
+    dut.io.releaseCompletion.ready.poke(true.B)
+    dut.io.protocolFault.ready.poke(true.B)
+  }
+
+  private def sendAddressBeats(
+    dut: RtProductionCore,
+    command: RtSpikeReplayCapture.Command,
+    kind: UInt,
+    address: RtSpikeReplayCapture.Lane => BigInt
+  ): Unit = {
+    for (beat <- 0 until params.issueBeatCount) {
+      var laneValid = BigInt(0)
+      val addresses = Array.fill(params.issueLanesPerBeat)(BigInt(0))
+      for (beatLane <- 0 until params.issueLanesPerBeat) {
+        val lane = beat * params.issueLanesPerBeat + beatLane
+        command.lanes.get(lane).foreach { captured =>
+          laneValid |= BigInt(1) << beatLane
+          addresses(beatLane) = address(captured)
+        }
+      }
+      if (laneValid != 0) {
+        dut.io.issueLaneBeat.bits.addressKind.poke(kind)
+        dut.io.issueLaneBeat.bits.beatIndex.poke(beat.U)
+        dut.io.issueLaneBeat.bits.laneValid.poke(laneValid.U)
+        for (beatLane <- 0 until params.issueLanesPerBeat)
+          dut.io.issueLaneBeat.bits.address(beatLane).poke(addresses(beatLane).U)
+        dut.io.issueLaneBeat.valid.poke(true.B)
+        dut.io.issueLaneBeat.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.issueLaneBeat.valid.poke(false.B)
+      }
+    }
+  }
+
+  private def applyWrite(oldLine: BigInt, data: BigInt, byteMask: BigInt): BigInt = {
+    var next = oldLine
+    for (byte <- 0 until 128 if ((byteMask >> byte) & 1) != 0) {
+      val mask = BigInt(0xff) << (byte * 8)
+      next = (next & ~mask) | (data & mask)
+    }
+    next
+  }
+
+  private def serviceOne(
+    dut: RtProductionCore,
+    privateMemory: mutable.Map[BigInt, BigInt],
+    globalMemory: mutable.Map[BigInt, BigInt],
+    idleLimit: Int): Option[RtSpikeReplayCapture.Packet] = {
+    var idle = 0
+    while (!dut.io.memoryRequest.valid.peek().litToBoolean &&
+      !dut.io.traverseWriteback.valid.peek().litToBoolean && idle < idleLimit) {
+      assert(!dut.io.protocolFault.valid.peek().litToBoolean,
+        s"protocol fault before replay memory request: cause=0x${dut.io.protocolFault.bits.cause.peek().litValue.toString(16)}")
+      dut.clock.step()
+      idle += 1
+    }
+    if (dut.io.traverseWriteback.valid.peek().litToBoolean)
+      return None
+    assert(idle < idleLimit, s"no replay memory request appeared within $idleLimit cycles")
+
+    val privatePort = dut.io.memoryRequest.bits.accessKind.peek().litValue == 0
+    val request = dut.io.memoryRequest
+    val response = dut.io.memoryResponse
+    val memory = if (privatePort) privateMemory else globalMemory
+    val block = request.bits.blockAddress.peek().litValue
+    val isWrite = request.bits.isWrite.peek().litToBoolean
+    val data = request.bits.data.peek().litValue
+    val byteMask = request.bits.byteMask.peek().litValue
+    val fragments = request.bits.fragmentValid.peek().litValue
+    val destination = request.bits.destinationKind.peek().litValue
+    val operandRole = request.bits.operandRole.peek().litValue
+    val owner = request.bits.ownerRequestIndex.peek().litValue
+    val destinationIndex = request.bits.destinationIndex.peek().litValue
+    assert(memory.contains(block),
+      s"RTL requested uncaptured ${if (privatePort) "private" else "global"} block 0x${block.toString(16)}")
+    val oldLine = memory(block)
+
+    dut.io.memoryRequest.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.memoryRequest.ready.poke(false.B)
+    if (isWrite)
+      memory(block) = applyWrite(oldLine, data, byteMask)
+
+    response.bits.data.poke((if (isWrite) BigInt(0) else oldLine).U)
+    response.bits.accessFault.poke(false.B)
+    response.bits.isWriteAck.poke(isWrite.B)
+    response.bits.fragmentValid.poke(fragments.U)
+    response.bits.destinationKind.poke(destination.U)
+    response.bits.operandRole.poke(operandRole.U)
+    response.bits.ownerRequestIndex.poke(owner.U)
+    response.bits.destinationIndex.poke(destinationIndex.U)
+    response.valid.poke(true.B)
+    var responseCycles = 0
+    while (!response.ready.peek().litToBoolean && responseCycles < 100) {
+      dut.clock.step()
+      responseCycles += 1
+    }
+    assert(response.ready.peek().litToBoolean,
+      s"replay response was not accepted for block 0x${block.toString(16)}")
+    dut.clock.step()
+    response.valid.poke(false.B)
+    Some(RtSpikeReplayCapture.Packet(privatePort, isWrite, block, data, byteMask,
+      fragments, destination))
+  }
+
+  private def loadWord(memory: mutable.Map[BigInt, BigInt], address: BigInt): BigInt = {
+    val block = address & ~BigInt(0x7f)
+    val offset = (address - block).toInt
+    (memory(block) >> (offset * 8)) & BigInt("ffffffff", 16)
+  }
+
+  private def finalPdsWordIsAuthoritative(
+    command: RtSpikeReplayCapture.Command,
+    address: BigInt
+  ): Boolean = command.lanes.exists { case (lane, laneAddress) =>
+    val offset = address - laneAddress.pdsAddress
+    if (offset < 0 || offset >= 0x180) {
+      false
+    } else if (offset < 0x60) {
+      true
+    } else {
+      val reason = (command.results(lane) & 0xff).toInt
+      reason match {
+        case RtCompactResult.AnyHitRequiredReason |
+             RtCompactResult.IntersectionRequiredReason =>
+          offset < 0xc0
+        case RtCompactResult.ClosestHitReadyReason |
+             RtCompactResult.HitDoneNoShaderReason =>
+          offset >= 0xc0 && offset < 0x120
+        case RtCompactResult.FaultReason |
+             RtCompactResult.UnsupportedReason =>
+          offset < 0x80
+        case _ => false
+      }
+    }
+  }
+
+  sys.env.get("VENTUS_RT_RTL_REPLAY").foreach { replayPath =>
+    val selectedCommands = sys.env.get("VENTUS_RT_RTL_REPLAY_COMMANDS")
+      .map(_.split(',').filter(_.nonEmpty).map(_.toLong).toSeq)
+      .getOrElse(Seq(0L))
+    val packetLimit = sys.env.get("VENTUS_RT_RTL_REPLAY_MAX_PACKETS")
+      .map(_.toInt).getOrElse(0)
+    val idleLimit = sys.env.get("VENTUS_RT_RTL_REPLAY_IDLE_LIMIT")
+      .map(_.toInt).getOrElse(2000)
+    val progressEvery = sys.env.get("VENTUS_RT_RTL_REPLAY_PROGRESS_PACKETS")
+      .map(_.toInt).getOrElse(0)
+
+    require(packetLimit == 0 || selectedCommands.size == 1,
+      "bounded replay prefixes cannot continue into another captured command")
+
+    s"real Sascha replay commands ${selectedCommands.mkString(",")} run through production RTL" in {
+      val commands = selectedCommands.map(RtSpikeReplayCapture.load(replayPath, _))
+      commands.foreach { command =>
+        val expectedLanes = (0 until params.laneCount)
+          .filter(lane => (command.issueMask & (BigInt(1) << lane)) != 0).toSet
+        require(command.issueMask != 0 && command.lanes.keySet == expectedLanes,
+          "replay lane records must exactly cover the active issue mask")
+        require(command.hardwareWarpId < params.warpCount,
+          "captured hardware warp is outside the replay harness")
+      }
+      val allPrivateBlocks = commands.flatMap(_.lanes.values)
+        .map(_.privateAddress & ~BigInt(0x7f)).toSet
+      val privateMemory = mutable.Map.empty[BigInt, BigInt]
+      val globalMemory = mutable.Map.empty[BigInt, BigInt]
+
+      test(new RtProductionCore(params, Some(schedulers), destinationIndexBits = 3))
+        .withAnnotations(Seq(VerilatorBackendAnnotation)) { dut =>
+        dut.clock.setTimeout(0)
+        initialize(dut, commands)
+        dut.clock.step()
+
+        commands.zipWithIndex.foreach { case (command, commandIndex) =>
+          val commandPrivateBlocks = command.lanes.values
+            .map(_.privateAddress & ~BigInt(0x7f)).toSet
+          command.initialBlocks.foreach { case (block, data) =>
+            if (commandPrivateBlocks.contains(block)) {
+              if (commandIndex == 0 || !privateMemory.contains(block)) {
+                privateMemory(block) = data
+              } else {
+                // RequestControlStore owns the logical six-entry frontier;
+                // its invalid/stale 48-byte private projection is explicitly
+                // not canonical and must not be reloaded on resume.  Compare
+                // the remaining persistent private state without overwriting
+                // the RTL-produced frontier bytes.
+                val persistentMask = ((BigInt(1) << 1024) - 1) ^
+                  ((BigInt(1) << (48 * 8)) - 1)
+                assert((privateMemory(block) & persistentMask) ==
+                    (data & persistentMask),
+                  s"private-state mismatch before replay command ${command.id} at " +
+                    s"0x${block.toString(16)}: RTL=0x${privateMemory(block).toString(16)} " +
+                    s"Spike=0x${data.toString(16)}")
+              }
+            } else {
+              // Scene blocks are immutable and Software PDS blocks are the
+              // captured callback boundary input for the next RT_TRAVERSE.
+              globalMemory(block) = data
+            }
+          }
+
+          dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+          dut.io.issueHeader.bits.hardwareWarpId.poke(command.hardwareWarpId.U)
+          dut.io.issueHeader.bits.destinationVreg.poke(13.U)
+          dut.io.issueHeader.bits.issuePc.poke("h200".U)
+          dut.io.issueHeader.bits.activeLaneMask.poke(command.issueMask.U)
+          dut.io.issueHeader.valid.poke(true.B)
+          dut.io.issueHeader.ready.expect(true.B)
+          dut.clock.step()
+          dut.io.issueHeader.valid.poke(false.B)
+          sendAddressBeats(dut, command, RtIssueAddressKind.Pds, _.pdsAddress)
+          sendAddressBeats(dut, command, RtIssueAddressKind.Private, _.privateAddress)
+
+          var packets = 0
+          var completion = false
+          val history = mutable.ArrayBuffer.empty[RtSpikeReplayCapture.Packet]
+          while (!completion && (packetLimit == 0 || packets < packetLimit)) {
+            if (dut.io.traverseWriteback.valid.peek().litToBoolean) {
+              completion = true
+            } else {
+              serviceOne(dut, privateMemory, globalMemory, idleLimit) match {
+                case Some(packet) =>
+                  history += packet
+                  packets += 1
+                  if (progressEvery > 0 && packets % progressEvery == 0) {
+                    System.err.println(
+                      s"RT replay command ${command.id}: $packets packets, terminal=false")
+                  }
+                case None =>
+                  completion = true
+              }
+            }
+          }
+
+          assert(!dut.io.protocolFault.valid.peek().litToBoolean,
+            s"real replay raised protocol fault after $packets packets")
+          if (packetLimit != 0 && !completion) {
+            assert(packets == packetLimit,
+              s"real replay stopped after $packets rather than $packetLimit packets")
+            System.err.println(
+              s"RT replay command ${command.id}: prefix stopped at $packets packets")
+          } else {
+            assert(completion,
+              s"real replay did not complete after $packets packets")
+            System.err.println(
+              s"RT replay command ${command.id}: writeback observed after $packets packets")
+            dut.io.traverseWriteback.bits.writeMask.expect(command.issueMask.U)
+            command.results.foreach { case (lane, expected) =>
+              val actual = dut.io.traverseWriteback.bits.result(lane).peek().litValue
+              assert(actual == expected,
+                s"compact-result mismatch for lane $lane after $packets packets: " +
+                  s"RTL=0x${actual.toString(16)} Spike=0x${expected.toString(16)} " +
+                  s"history=${history.mkString("[", ", ", "]")}")
+            }
+
+            command.finalWrites.foreach { case (address, expected) =>
+              val isPrivate = allPrivateBlocks.contains(address & ~BigInt(0x7f))
+              val memory = if (isPrivate) {
+                privateMemory
+              } else {
+                globalMemory
+              }
+              // Terminal results do not allocate a private CommitDataEntry.
+              // After matching release ADR-0008 declares the full shared
+              // private slot invalid and forbids terminal shaders from reading
+              // it.  Spike synchronizes a canonical debug image here while RTL
+              // may retain its last live projection, so only Software PDS and
+              // other externally visible writes are terminal-state authority.
+              if (!isPrivate && finalPdsWordIsAuthoritative(command, address)) {
+                assert(loadWord(memory, address) == expected,
+                  s"final replay word mismatch at 0x${address.toString(16)}: " +
+                    s"RTL=0x${loadWord(memory, address).toString(16)} " +
+                    s"Spike=0x${expected.toString(16)}")
+              }
+            }
+            System.err.println(
+              s"RT replay command ${command.id}: writeback accepted after $packets packets")
+
+            dut.io.traverseWriteback.ready.poke(true.B)
+            dut.clock.step()
+            dut.io.traverseWriteback.ready.poke(false.B)
+          }
+        }
+      }
+    }
+  }
+}

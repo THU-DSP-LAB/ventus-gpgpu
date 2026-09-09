@@ -5,11 +5,11 @@
 package pipeline
 
 import chisel3._
-import chisel3.util.{Decoupled, Enum, PopCount}
+import chisel3.util.{Decoupled, Enum}
 import rtcore._
 import top.parameters._
 
-/** Converts one held vector execution packet into the V5 header/lane-beat carrier. */
+/** Packetizes one vector execution packet and independently adapts completions. */
 class RtShaderCoreAdapter(params: RtCoreParams = RtCoreParams()) extends Module {
   require(params.laneCount == num_thread)
   require(params.destinationVregBits == regidx_width + regext_width)
@@ -26,24 +26,25 @@ class RtShaderCoreAdapter(params: RtCoreParams = RtCoreParams()) extends Module 
     val vectorWriteback = Decoupled(new WriteVecCtrl)
     val releaseRetire = Decoupled(new RtReleaseCompletion(params))
     val faultToWarp = Decoupled(new RtProtocolFault(params.widths))
-    val hardOpBusyMask = Output(UInt(params.warpCount.W))
+    val packetTransferComplete = Output(Bool())
   })
 
-  private val Seq(idle, sendHeader, sendPds, sendPrivate, waitCompletion) = Enum(5)
+  private val Seq(idle, sendHeader, sendPds, sendPrivate) = Enum(4)
   private val state = RegInit(idle)
   private val held = Reg(new vExeData)
   private val beatIndex = RegInit(0.U(params.issueBeatIndexBits.W))
-  private val busy = RegInit(0.U(params.warpCount.W))
+  private val spikeInfoByWarp = if (SPIKE_OUTPUT)
+    Some(Reg(Vec(params.warpCount, new InstWriteBack))) else None
 
-  io.hardOpBusyMask := busy
   private val inputWarpInRange = io.in.bits.ctrl.wid < params.warpCount.U
-  private val inputWarpBusy = Mux(inputWarpInRange, busy(io.in.bits.ctrl.wid), true.B)
-  io.in.ready := state === idle && !inputWarpBusy &&
+  io.in.ready := state === idle && inputWarpInRange &&
     io.in.bits.ctrl.rt_cmd =/= RtDecodeCmd.None
 
   when(io.in.fire) {
     held := io.in.bits
-    busy := busy.bitSet(io.in.bits.ctrl.wid, true.B)
+    if (SPIKE_OUTPUT) {
+      spikeInfoByWarp.get(io.in.bits.ctrl.wid) := io.in.bits.ctrl.spike_info.get
+    }
     state := sendHeader
   }
 
@@ -73,8 +74,11 @@ class RtShaderCoreAdapter(params: RtCoreParams = RtCoreParams()) extends Module 
       )).asUInt
       for (lane <- 0 until params.issueLanesPerBeat) {
         val absoluteLane = beat * params.issueLanesPerBeat + lane
-        currentPdsAddress(lane) := held.in1(absoluteLane)
-        currentPrivateAddress(lane) := held.in2(absoluteLane)
+        // The accepted assembly order is `vd, v_pds, v_private`, while the
+        // V5 encoding places PDS in vs2 and private in vs1.  Ventus therefore
+        // presents private through in1 and PDS through in2.
+        currentPdsAddress(lane) := held.in2(absoluteLane)
+        currentPrivateAddress(lane) := held.in1(absoluteLane)
       }
     }
   }
@@ -89,10 +93,14 @@ class RtShaderCoreAdapter(params: RtCoreParams = RtCoreParams()) extends Module 
   io.issueLaneBeat.bits.address := Mux(sendingPds,
     currentPdsAddress, currentPrivateAddress)
 
+  io.packetTransferComplete := false.B
   private def advanceBeat(nextState: UInt): Unit = {
     when(beatIndex === (params.issueBeatCount - 1).U) {
       beatIndex := 0.U
       state := nextState
+      when(nextState === idle) {
+        io.packetTransferComplete := true.B
+      }
     }.otherwise {
       beatIndex := beatIndex + 1.U
     }
@@ -100,46 +108,51 @@ class RtShaderCoreAdapter(params: RtCoreParams = RtCoreParams()) extends Module 
 
   when(sendingPds) {
     when(!currentLaneValid.orR || io.issueLaneBeat.fire) {
-      advanceBeat(Mux(isTraverse, sendPrivate, waitCompletion))
+      advanceBeat(Mux(isTraverse, sendPrivate, idle))
     }
   }
   when(sendingPrivate) {
     when(!currentLaneValid.orR || io.issueLaneBeat.fire) {
-      advanceBeat(waitCompletion)
+      advanceBeat(idle)
     }
   }
 
-  private val writebackMatches = state === waitCompletion &&
-    io.traverseWriteback.bits.hardwareWarpId === held.ctrl.wid
-  io.vectorWriteback.valid := io.traverseWriteback.valid && writebackMatches
+  io.vectorWriteback.valid := io.traverseWriteback.valid
   io.vectorWriteback.bits.wb_wvd_rd := io.traverseWriteback.bits.result
   io.vectorWriteback.bits.wvd_mask := io.traverseWriteback.bits.writeMask.asBools
   io.vectorWriteback.bits.wvd := true.B
   io.vectorWriteback.bits.reg_idxw := io.traverseWriteback.bits.destinationVreg
   io.vectorWriteback.bits.warp_id := io.traverseWriteback.bits.hardwareWarpId
   if (SPIKE_OUTPUT) {
-    io.vectorWriteback.bits.spike_info.get := held.ctrl.spike_info.get
+    val safeWarp = Mux(io.traverseWriteback.bits.hardwareWarpId < params.warpCount.U,
+      io.traverseWriteback.bits.hardwareWarpId, 0.U)
+    io.vectorWriteback.bits.spike_info.get := spikeInfoByWarp.get(safeWarp)
   }
-  io.traverseWriteback.ready := writebackMatches && io.vectorWriteback.ready
+  io.traverseWriteback.ready := io.vectorWriteback.ready
 
-  private val releaseMatches = state === waitCompletion &&
-    io.releaseCompletion.bits.hardwareWarpId === held.ctrl.wid
-  io.releaseRetire.valid := io.releaseCompletion.valid && releaseMatches
+  io.releaseRetire.valid := io.releaseCompletion.valid
   io.releaseRetire.bits := io.releaseCompletion.bits
-  io.releaseCompletion.ready := releaseMatches && io.releaseRetire.ready
+  io.releaseCompletion.ready := io.releaseRetire.ready
 
-  private val faultMatches = state === waitCompletion &&
-    io.protocolFault.bits.hardwareWarpId === held.ctrl.wid
-  io.faultToWarp.valid := io.protocolFault.valid && faultMatches
+  io.faultToWarp.valid := io.protocolFault.valid
   io.faultToWarp.bits := io.protocolFault.bits
-  io.protocolFault.ready := faultMatches && io.faultToWarp.ready
+  io.protocolFault.ready := io.faultToWarp.ready
 
-  private val completionFire = io.traverseWriteback.fire ||
-    io.releaseCompletion.fire || io.protocolFault.fire
-  when(completionFire) {
-    assert(PopCount(VecInit(io.traverseWriteback.fire,
-      io.releaseCompletion.fire, io.protocolFault.fire)) === 1.U)
-    busy := busy.bitSet(held.ctrl.wid, false.B)
+  // A synchronous ingress fault terminates only the matching packet transfer;
+  // completions for an older/different warp remain independent of `held`.
+  when(io.protocolFault.fire && state =/= idle &&
+    io.protocolFault.bits.hardwareWarpId === held.ctrl.wid) {
     state := idle
+    io.packetTransferComplete := true.B
+  }
+
+  when(io.traverseWriteback.valid) {
+    assert(io.traverseWriteback.bits.hardwareWarpId < params.warpCount.U)
+  }
+  when(io.releaseCompletion.valid) {
+    assert(io.releaseCompletion.bits.hardwareWarpId < params.warpCount.U)
+  }
+  when(io.protocolFault.valid) {
+    assert(io.protocolFault.bits.hardwareWarpId < params.warpCount.U)
   }
 }

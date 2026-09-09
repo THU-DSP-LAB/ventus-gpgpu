@@ -31,18 +31,29 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
   private def initialize(dut: RtOperandFetch): Unit = {
     Seq(dut.io.nodeReservation, dut.io.primitiveReservation,
       dut.io.instanceReservation, dut.io.frontierReservation).foreach(_.valid.poke(false.B))
-    Seq(dut.io.nodeStatus(0), dut.io.primitiveStatus(0),
-      dut.io.instanceStatus(0), dut.io.frontierStatus(0)).foreach(clearStatus)
+    Seq(dut.io.nodeStatus, dut.io.primitiveStatus,
+      dut.io.instanceStatus, dut.io.frontierStatus).foreach(_.foreach(clearStatus))
     Seq(dut.io.nodeProgress, dut.io.primitiveProgress,
       dut.io.instanceProgress, dut.io.frontierProgress).foreach(_.ready.poke(true.B))
     Seq(dut.io.nodeUnitIssue, dut.io.primitiveUnitIssue,
       dut.io.instanceUnitIssue, dut.io.frontierUnitIssue).foreach(_.valid.poke(false.B))
     dut.io.operand.foreach(_.ready.poke(false.B))
-    dut.io.privateRequest.ready.poke(false.B)
-    dut.io.globalRequest.ready.poke(false.B)
-    dut.io.privateResponse.valid.poke(false.B)
-    dut.io.globalResponse.valid.poke(false.B)
+    dut.io.initialPrivateRead.foreach(_.valid.poke(false.B))
+    dut.io.initialPrivateRead(0).bits.blockAddress.poke(0.U)
+    dut.io.initialPrivateRead(0).bits.ownerRequestIndex.poke(0.U)
+    dut.io.initialPrivateRead(0).bits.destinationIndex.poke(0.U)
+    dut.io.initialPrivateRead(0).bits.fragmentValid.poke(0.U)
+    dut.io.memoryRequest.ready.poke(false.B)
+    dut.io.memoryResponse.valid.poke(false.B)
     dut.io.protocolFault.ready.poke(true.B)
+  }
+
+  private def acceptResponse(dut: RtOperandFetch): Unit = {
+    // Route preparation cannot consume a response; commit is one cycle later.
+    dut.io.memoryResponse.ready.expect(false.B)
+    dut.clock.step()
+    dut.io.memoryResponse.ready.expect(true.B)
+    dut.clock.step()
   }
 
   private def setNodeCollecting(
@@ -65,81 +76,102 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
     status.faultClass.poke(0.U)
   }
 
-  "a reserved Node slot fetches private then VTAS data and preserves its owner" in {
+  "atomic initial read holds its owner under backpressure then fetches VTAS data" in {
     test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
       initialize(dut)
       dut.clock.step()
 
       dut.io.nodeReservation.bits.slotIndex.poke(0.U)
       dut.io.nodeReservation.bits.ownerRequestIndex.poke(3.U)
-      dut.io.nodeReservation.bits.control.hardwareWarpId.poke(1.U)
-      dut.io.nodeReservation.bits.control.laneId.poke(5.U)
-      dut.io.nodeReservation.bits.control.privateSlotAddress.poke("h1000".U)
-      dut.io.nodeReservation.bits.control.phase.poke(RtRequestPhase.OperandWait)
-      dut.io.nodeReservation.bits.control.target.poke(RtTarget.Node)
-      dut.io.nodeReservation.bits.control.stackControl.poke((BigInt(1) << 9).U)
+      dut.io.nodeReservation.bits.context.stackControl.poke((BigInt(1) << 9).U)
       for (slot <- 0 until 6) {
-        dut.io.nodeReservation.bits.control.frontierSlotClass(slot).poke(RtTarget.Node)
+        dut.io.nodeReservation.bits.context.frontierSlotClass(slot).poke(RtTarget.Node)
       }
       dut.io.nodeReservation.valid.poke(true.B)
-      setNodeCollecting(dut, 0, 0, 0, 0)
-      dut.clock.step()
-      dut.io.nodeReservation.valid.poke(false.B)
-
-      dut.io.privateRequest.valid.expect(true.B)
-      dut.io.privateRequest.bits.blockAddress.expect("h1000".U)
-      dut.io.privateRequest.bits.fragmentValid.expect("h7".U)
-      dut.io.privateRequest.bits.ownerRequestIndex.expect(3.U)
-      dut.io.privateRequest.bits.destinationIndex.expect(0.U)
-      dut.io.privateRequest.ready.poke(true.B)
-      dut.clock.step()
-      dut.io.privateRequest.ready.poke(false.B)
-      dut.io.nodeProgress.valid.expect(true.B)
-      dut.io.nodeProgress.bits.update.privateIssuedMask.expect("h7".U)
-      dut.io.privateRequest.valid.expect(false.B)
+      dut.io.initialPrivateRead(0).bits.blockAddress.poke("h1000".U)
+      dut.io.initialPrivateRead(0).bits.ownerRequestIndex.poke(3.U)
+      dut.io.initialPrivateRead(0).bits.destinationIndex.poke(0.U)
+      dut.io.initialPrivateRead(0).bits.fragmentValid.poke(7.U)
+      dut.io.initialPrivateRead(0).valid.poke(true.B)
+      dut.io.initialPrivateRead(0).ready.expect(true.B)
+      assert(!dut.io.memoryRequest.valid.peek().litToBoolean || dut.io.memoryRequest.bits.accessKind.peek().litValue != 0) // no flow before owner installation
       setNodeCollecting(dut, 7, 0, 0, 0)
       dut.clock.step()
-      dut.io.privateRequest.valid.expect(false.B)
+      dut.io.nodeReservation.valid.poke(false.B)
+      // A different next candidate cannot overwrite the full holding entry.
+      dut.io.initialPrivateRead(0).bits.blockAddress.poke("h2000".U)
+      dut.io.initialPrivateRead(0).bits.ownerRequestIndex.poke(4.U)
+      for (_ <- 0 until 5) {
+        dut.io.initialPrivateRead(0).ready.expect(false.B)
+        dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(0.U)
+        dut.io.memoryRequest.bits.blockAddress.expect("h1000".U)
+        dut.io.memoryRequest.bits.ownerRequestIndex.expect(3.U)
+        dut.io.nodeProgress.valid.expect(false.B)
+        dut.clock.step()
+      }
+      dut.io.initialPrivateRead(0).valid.poke(false.B)
+
+      dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(0.U)
+      dut.io.memoryRequest.bits.blockAddress.expect("h1000".U)
+      dut.io.memoryRequest.bits.fragmentValid.expect("h7".U)
+      dut.io.memoryRequest.bits.ownerRequestIndex.expect(3.U)
+      dut.io.memoryRequest.bits.destinationIndex.expect(0.U)
+      dut.io.memoryRequest.ready.poke(true.B)
+      dut.io.initialPrivateRead(0).ready.expect(false.B) // ready is registered occupancy only
+      dut.clock.step()
+      dut.io.memoryRequest.ready.poke(false.B)
+      dut.io.initialPrivateRead(0).ready.expect(true.B)
+      dut.io.nodeProgress.valid.expect(false.B) // issued mask was installed at reservation
+      assert(!dut.io.memoryRequest.valid.peek().litToBoolean || dut.io.memoryRequest.bits.accessKind.peek().litValue != 0)
+      dut.clock.step()
+      assert(!dut.io.memoryRequest.valid.peek().litToBoolean || dut.io.memoryRequest.bits.accessKind.peek().litValue != 0)
 
       val selectedEntry = BigInt(0x101)
       val privateData = selectedEntry | (BigInt("80000000", 16) << (0x58 * 8))
-      dut.io.privateResponse.bits.data.poke(privateData.U)
-      dut.io.privateResponse.bits.accessFault.poke(false.B)
-      dut.io.privateResponse.bits.isWriteAck.poke(false.B)
-      dut.io.privateResponse.bits.fragmentValid.poke("h7".U)
-      dut.io.privateResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
-      dut.io.privateResponse.bits.ownerRequestIndex.poke(3.U)
-      dut.io.privateResponse.bits.destinationIndex.poke(0.U)
-      dut.io.privateResponse.valid.poke(true.B)
-      dut.io.privateResponse.ready.expect(true.B)
-      dut.clock.step()
-      dut.io.privateResponse.valid.poke(false.B)
+      dut.io.memoryResponse.bits.data.poke(privateData.U)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke("h7".U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(3.U)
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+      dut.io.memoryResponse.valid.poke(true.B)
+      acceptResponse(dut)
+      dut.io.memoryResponse.valid.poke(false.B)
       dut.io.nodeProgress.bits.update.privateReceivedMask.expect("h7".U)
       setNodeCollecting(dut, 7, 7, 0, 0)
       dut.clock.step()
 
-      dut.io.privateRequest.valid.expect(false.B)
-      dut.io.globalRequest.valid.expect(true.B)
-      dut.io.globalRequest.bits.blockAddress.expect("h80000100".U)
-      dut.io.globalRequest.bits.fragmentValid.expect("hf".U)
-      dut.io.globalRequest.ready.poke(true.B)
+      for (_ <- 0 until 4) {
+        dut.io.memoryRequest.valid.expect(false.B)
+        dut.clock.step()
+      }
+      assert(!dut.io.memoryRequest.valid.peek().litToBoolean || dut.io.memoryRequest.bits.accessKind.peek().litValue != 0)
+      dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(1.U)
+      dut.io.memoryRequest.bits.blockAddress.expect("h80000100".U)
+      dut.io.memoryRequest.bits.fragmentValid.expect("hf".U)
+      dut.io.memoryRequest.ready.poke(true.B)
       dut.clock.step()
-      dut.io.globalRequest.ready.poke(false.B)
+      dut.io.memoryRequest.ready.poke(false.B)
       setNodeCollecting(dut, 7, 7, 15, 0)
       dut.clock.step()
 
       val globalData = BigInt("123456789abcdef", 16)
-      dut.io.globalResponse.bits.data.poke(globalData.U)
-      dut.io.globalResponse.bits.accessFault.poke(false.B)
-      dut.io.globalResponse.bits.isWriteAck.poke(false.B)
-      dut.io.globalResponse.bits.fragmentValid.poke("hf".U)
-      dut.io.globalResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
-      dut.io.globalResponse.bits.ownerRequestIndex.poke(3.U)
-      dut.io.globalResponse.bits.destinationIndex.poke(0.U)
-      dut.io.globalResponse.valid.poke(true.B)
-      dut.io.globalResponse.ready.expect(true.B)
-      dut.clock.step()
-      dut.io.globalResponse.valid.poke(false.B)
+      dut.io.memoryResponse.bits.data.poke(globalData.U)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke("hf".U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(3.U)
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.Scene)
+      dut.io.memoryResponse.valid.poke(true.B)
+      acceptResponse(dut)
+      dut.io.memoryResponse.valid.poke(false.B)
       setNodeCollecting(dut, 7, 7, 15, 15)
       dut.clock.step()
 
@@ -147,12 +179,12 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.nodeUnitIssue.bits.slotIndex.poke(0.U)
       dut.io.nodeUnitIssue.bits.ownerRequestIndex.poke(3.U)
       dut.io.nodeUnitIssue.valid.poke(true.B)
-      dut.io.operand(RtProducerKind.NodeValue).ready.poke(true.B)
-      dut.io.operand(RtProducerKind.NodeValue).valid.expect(true.B)
-      dut.io.operand(RtProducerKind.NodeValue).bits.requestControlIndex.expect(3.U)
-      dut.io.operand(RtProducerKind.NodeValue).bits.privateData.expect(privateData.U)
-      dut.io.operand(RtProducerKind.NodeValue).bits.globalData.expect(globalData.U)
-      dut.io.operand(RtProducerKind.NodeValue).bits.selectedFrontierEntry.expect(selectedEntry.U)
+      dut.io.nodeOperand.ready.poke(true.B)
+      dut.io.nodeOperand.valid.expect(true.B)
+      dut.io.nodeOperand.bits.requestControlIndex.expect(3.U)
+      dut.io.nodeOperand.bits.privateData.expect(privateData.U)
+      dut.io.nodeOperand.bits.globalData.expect(globalData.U)
+      dut.io.nodeOperand.bits.selectedFrontierEntry.expect(selectedEntry.U)
       dut.clock.step()
     }
   }
@@ -161,19 +193,250 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
     test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
       initialize(dut)
       dut.clock.step()
-      dut.io.globalResponse.bits.data.poke(0.U)
-      dut.io.globalResponse.bits.accessFault.poke(false.B)
-      dut.io.globalResponse.bits.isWriteAck.poke(false.B)
-      dut.io.globalResponse.bits.fragmentValid.poke(1.U)
-      dut.io.globalResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
-      dut.io.globalResponse.bits.ownerRequestIndex.poke(7.U)
-      dut.io.globalResponse.bits.destinationIndex.poke(0.U)
-      dut.io.globalResponse.valid.poke(true.B)
-      dut.clock.step()
-      dut.io.globalResponse.valid.poke(false.B)
+      dut.io.memoryResponse.bits.data.poke(0.U)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke(1.U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(7.U)
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.Scene)
+      dut.io.memoryResponse.valid.poke(true.B)
+      acceptResponse(dut)
+      dut.io.memoryResponse.valid.poke(false.B)
       dut.io.protocolFault.valid.expect(true.B)
       dut.io.protocolFault.bits.cause.expect("h07".U)
       dut.clock.step()
+    }
+  }
+
+  for ((base, offset) <- Seq((BigInt("8000fff8", 16), BigInt(0x100)),
+    (BigInt("fffffff8", 16), BigInt(0x100)),
+    (BigInt("1234fff8", 16), BigInt(0x1fff8)))) {
+    s"registered address carries and holds base=${base.toString(16)} offset=${offset.toString(16)}" in {
+      test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
+        initialize(dut)
+        val r = dut.io.nodeReservation
+        r.valid.poke(true.B)
+        r.bits.slotIndex.poke(0.U)
+        r.bits.ownerRequestIndex.poke(3.U)
+        r.bits.context.stackControl.poke(512.U)
+        r.bits.context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+        setNodeCollecting(dut, 7, 0, 0, 0)
+        dut.clock.step()
+        r.valid.poke(false.B)
+        val response = dut.io.memoryResponse
+        response.valid.poke(true.B)
+        response.bits.data.poke(((base << (0x58 * 8)) | offset | 1).U)
+        response.bits.accessFault.poke(false.B)
+        response.bits.isWriteAck.poke(false.B)
+        response.bits.fragmentValid.poke(7.U)
+        response.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+        response.bits.operandRole.poke(RtMemOperandRole.RayState)
+        response.bits.ownerRequestIndex.poke(3.U)
+        response.bits.destinationIndex.poke(0.U)
+        acceptResponse(dut)
+        response.valid.poke(false.B)
+        setNodeCollecting(dut, 7, 7, 0, 0)
+        dut.clock.step(5) // progress drain + selection + descriptor + two address stages
+        val expected = (base + offset) & BigInt("ffffff80", 16)
+        for (_ <- 0 until 12) {
+          dut.io.memoryRequest.valid.expect(true.B)
+          dut.io.memoryRequest.bits.blockAddress.expect(expected.U)
+          dut.io.memoryRequest.bits.ownerRequestIndex.expect(3.U)
+          dut.io.nodeProgress.valid.expect(false.B) // preparation is not issued
+          dut.clock.step()
+        }
+        dut.io.memoryRequest.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.nodeProgress.bits.update.globalIssuedMask.expect(15.U)
+        setNodeCollecting(dut, 7, 7, 15, 0)
+        for (_ <- 0 until 6) {
+          dut.io.memoryRequest.valid.expect(false.B)
+          dut.clock.step()
+        }
+      }
+    }
+  }
+
+
+  for (responseDelay <- Seq(1, 4)) {
+  s"an older response drains during scene preparation or backpressure (delay=$responseDelay)" in {
+    test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
+      initialize(dut)
+      for ((reservation, owner) <- Seq((dut.io.nodeReservation, 3), (dut.io.primitiveReservation, 4))) {
+        reservation.bits.slotIndex.poke(0.U)
+        reservation.bits.ownerRequestIndex.poke(owner.U)
+        reservation.bits.context.stackControl.poke(1.U)
+        reservation.bits.context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+        reservation.valid.poke(true.B)
+      }
+      setNodeCollecting(dut, 7, 7, 0, 0)
+      val primitive = dut.io.primitiveStatus(0)
+      primitive.state.poke(RtOperationSlotState.ReservedCollecting)
+      primitive.ownerRequestIndex.poke(4.U)
+      primitive.privateRequiredMask.poke(1.U)
+      primitive.privateIssuedMask.poke(1.U)
+      dut.clock.step()
+      dut.io.nodeReservation.valid.poke(false.B)
+      dut.io.primitiveReservation.valid.poke(false.B)
+      dut.clock.step(responseDelay)
+      dut.io.memoryRequest.valid.expect((responseDelay == 4).B)
+      val heldAddress = BigInt(0) // initialized private line and zero offset
+      dut.io.memoryResponse.bits.data.poke(0.U)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(false.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke(1.U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(4.U)
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+      dut.io.memoryResponse.valid.poke(true.B)
+      dut.io.memoryRequest.valid.expect(false.B)
+      acceptResponse(dut)
+      dut.io.memoryResponse.valid.poke(false.B)
+      dut.io.primitiveProgress.valid.expect(true.B)
+      dut.io.primitiveProgress.bits.update.privateReceivedMask.expect(1.U)
+      primitive.privateReceivedMask.poke(1.U)
+      dut.clock.step()
+      dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.operandRole.expect(RtMemOperandRole.Scene)
+      dut.io.memoryRequest.bits.ownerRequestIndex.expect(3.U)
+      dut.io.memoryRequest.bits.blockAddress.expect(heldAddress.U)
+    }
+  }
+  }
+
+  "registered response routes preserve target-local slots, stalled progress and reused owners" in {
+    val multi = RtTargetSchedulerSetParams(core, 2, 3, 2, 1)
+    test(new RtOperandFetch(multi, destinationIndexBits = 2)) { dut =>
+      initialize(dut)
+      val reservations = Seq(dut.io.nodeReservation, dut.io.primitiveReservation,
+        dut.io.instanceReservation, dut.io.frontierReservation)
+      val statuses = Seq(dut.io.nodeStatus, dut.io.primitiveStatus,
+        dut.io.instanceStatus, dut.io.frontierStatus)
+      val progresses = Seq(dut.io.nodeProgress, dut.io.primitiveProgress,
+        dut.io.instanceProgress, dut.io.frontierProgress)
+      val issues = Seq(dut.io.nodeUnitIssue, dut.io.primitiveUnitIssue,
+        dut.io.instanceUnitIssue, dut.io.frontierUnitIssue)
+      val slots = Seq(1, 2, 1, 0)
+      def reserve(target: Int, owner: Int): Unit = {
+        val r = reservations(target)
+        r.valid.poke(true.B)
+        r.bits.slotIndex.poke(slots(target).U)
+        r.bits.ownerRequestIndex.poke(owner.U)
+        r.bits.context.stackControl.poke(512.U)
+        r.bits.context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+        val s = statuses(target)(slots(target))
+        clearStatus(s)
+        s.state.poke(RtOperationSlotState.ReservedCollecting)
+        s.ownerRequestIndex.poke(owner.U)
+        s.privateRequiredMask.poke(1.U)
+        s.privateIssuedMask.poke(1.U)
+        dut.clock.step()
+        r.valid.poke(false.B)
+      }
+      for (target <- 0 until 4) reserve(target, target)
+      def present(target: Int, owner: Int, data: BigInt): Unit = {
+        val r = dut.io.memoryResponse
+        r.valid.poke(true.B)
+        r.bits.data.poke(data.U)
+        r.bits.accessFault.poke(false.B)
+        r.bits.isWriteAck.poke(false.B)
+        r.bits.fragmentValid.poke(1.U)
+        r.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+        r.bits.operandRole.poke(RtMemOperandRole.RayState)
+        r.bits.ownerRequestIndex.poke(owner.U)
+        r.bits.destinationIndex.poke(slots(target).U)
+      }
+      // Different targets use overlapping destination indices; response order
+      // deliberately differs from target priority. Last transaction reuses a
+      // consumed Primitive slot with a new request owner.
+      for ((target, owner) <- Seq((2, 2), (0, 0), (3, 3), (1, 1), (1, 5))) {
+        if (owner == 5) reserve(target, owner)
+        val data = BigInt(0x101 + owner * 128)
+        progresses.foreach(_.ready.poke(false.B))
+        present(target, owner, data)
+        progresses.foreach(_.valid.expect(false.B))
+        acceptResponse(dut)
+        dut.io.memoryResponse.valid.poke(false.B)
+        for (_ <- 0 until 5) {
+          for (t <- 0 until 4) progresses(t).valid.expect((t == target).B)
+          progresses(target).bits.slotIndex.expect(slots(target).U)
+          progresses(target).bits.update.privateReceivedMask.expect(1.U)
+          dut.io.memoryResponse.ready.expect(false.B)
+          dut.io.protocolFault.valid.expect(false.B)
+          dut.clock.step()
+        }
+        progresses(target).ready.poke(true.B)
+        dut.clock.step()
+        val s = statuses(target)(slots(target))
+        s.privateReceivedMask.poke(1.U)
+        s.state.poke(RtOperationSlotState.ReadyForUnit)
+        val issue = issues(target)
+        issue.valid.poke(true.B)
+        issue.bits.ownerRequestIndex.poke(owner.U)
+        issue.bits.slotIndex.poke(slots(target).U)
+        dut.io.operand(target).ready.poke(true.B)
+        issue.ready.expect(true.B)
+        dut.io.operand(target).bits.requestControlIndex.expect(owner.U)
+        dut.io.operand(target).bits.selectedFrontierEntry.expect(data.U)
+        dut.clock.step()
+        issue.valid.poke(false.B)
+        dut.io.operand(target).ready.poke(false.B)
+        clearStatus(s)
+      }
+      // Old owner's response must not match a reused slot.
+      reserve(1, 6)
+      present(1, 1, BigInt(0xdead))
+      acceptResponse(dut)
+      dut.io.memoryResponse.valid.poke(false.B)
+      dut.io.protocolFault.valid.expect(true.B)
+      progresses.foreach(_.valid.expect(false.B))
+      dut.clock.step()
+      // Reset also drops a prepared route without consuming/publishing it.
+      present(1, 6, BigInt(0xbeef))
+      dut.io.memoryResponse.ready.expect(false.B)
+      dut.clock.step()
+      dut.io.memoryResponse.ready.expect(true.B)
+      dut.reset.poke(true.B)
+      dut.clock.step()
+      dut.io.memoryResponse.valid.poke(false.B)
+      dut.reset.poke(false.B)
+      dut.clock.step(3)
+      progresses.foreach(_.valid.expect(false.B))
+      dut.io.protocolFault.valid.expect(false.B)
+    }
+  }
+
+  "four target ingress descriptors enqueue together and drain without owner loss" in {
+    test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
+      initialize(dut)
+      for (target <- 0 until 4) {
+        val in = dut.io.initialPrivateRead(target)
+        in.valid.poke(true.B)
+        in.bits.blockAddress.poke((0x1000 + target * 128).U)
+        in.bits.ownerRequestIndex.poke(target.U)
+        in.bits.destinationIndex.poke(0.U)
+        in.bits.fragmentValid.poke(scheduler.privateRequiredMasks(target).U)
+        in.ready.expect(true.B)
+      }
+      dut.io.memoryRequest.valid.expect(false.B)
+      dut.clock.step()
+      dut.io.initialPrivateRead.foreach(_.valid.poke(false.B))
+      val seen = scala.collection.mutable.Set.empty[Int]
+      dut.io.memoryRequest.ready.poke(true.B)
+      for (_ <- 0 until 4) {
+        dut.io.memoryRequest.valid.expect(true.B)
+        val owner = dut.io.memoryRequest.bits.ownerRequestIndex.peek().litValue.toInt
+        assert(!seen(owner))
+        seen += owner
+        dut.io.memoryRequest.bits.blockAddress.expect((0x1000 + owner * 128).U)
+        dut.io.memoryRequest.bits.operandRole.expect(RtMemOperandRole.RayState)
+        dut.clock.step()
+      }
+      assert(seen == Set(0, 1, 2, 3))
+      dut.io.memoryRequest.valid.expect(false.B)
     }
   }
 }

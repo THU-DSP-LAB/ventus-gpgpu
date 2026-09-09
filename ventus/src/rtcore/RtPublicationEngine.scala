@@ -16,14 +16,31 @@ class RtPublicationEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
   val io = IO(new Bundle {
     val privatePublication = Flipped(Decoupled(new RtCommitDataEntry(params)))
     val boundaryPublication = Flipped(Decoupled(new RtBoundaryDataEntry(params)))
-    val privateRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val privateResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
-    val globalRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
-    val globalResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+    val memoryRequest = Decoupled(new RtMemReq128(params, destinationIndexBits))
+    val memoryResponse = Flipped(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
     val privateAck = Decoupled(new RtPrivatePublicationAck(params))
     val boundaryAck = Decoupled(new RtBoundaryPublicationAck(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
   })
+
+  private val privateRequest = Wire(Decoupled(new RtMemReq128(params, destinationIndexBits)))
+  private val boundaryRequest = Wire(Decoupled(new RtMemReq128(params, destinationIndexBits)))
+  private val requests = Module(new RtResettableRRArbiter(
+    new RtMemReq128(params, destinationIndexBits), 2))
+  requests.io.in(0) <> privateRequest
+  requests.io.in(1) <> boundaryRequest
+  io.memoryRequest <> requests.io.out
+  private val privateResponse = Wire(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+  private val boundaryResponse = Wire(Decoupled(new RtMemRsp128(params, destinationIndexBits)))
+  privateResponse.valid := io.memoryResponse.valid &&
+    io.memoryResponse.bits.destinationKind === RtMemDestinationKind.PrivateCommit
+  boundaryResponse.valid := io.memoryResponse.valid &&
+    io.memoryResponse.bits.destinationKind === RtMemDestinationKind.Boundary
+  privateResponse.bits := io.memoryResponse.bits
+  boundaryResponse.bits := io.memoryResponse.bits
+  io.memoryResponse.ready := Mux(
+    io.memoryResponse.bits.destinationKind === RtMemDestinationKind.PrivateCommit,
+    privateResponse.ready, boundaryResponse.ready)
 
   // These queues are the memory queues named by the ADR.  Result Commit wide
   // entries may be released on the corresponding enqueue handshake.
@@ -68,29 +85,37 @@ class RtPublicationEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
     privateState := privateIssue
   }
 
-  io.privateRequest.valid := privateState === privateIssue && !faultValid
-  io.privateRequest.bits := 0.U.asTypeOf(io.privateRequest.bits)
-  io.privateRequest.bits.blockAddress := privateHeld.privateSlotAddress
-  io.privateRequest.bits.isWrite := true.B
-  io.privateRequest.bits.data := privateHeld.privateDelta.data
-  io.privateRequest.bits.byteMask := privateHeld.privateDelta.byteMask
-  io.privateRequest.bits.fragmentValid := privateHeld.privateDelta.fragmentValid
-  io.privateRequest.bits.destinationKind := RtMemDestinationKind.PrivateCommit
-  io.privateRequest.bits.ownerRequestIndex := privateHeld.ownerRequestIndex
-  when(io.privateRequest.fire) { privateState := privateWait }
+  privateRequest.valid := privateState === privateIssue && !faultValid
+  privateRequest.bits := 0.U.asTypeOf(privateRequest.bits)
+  privateRequest.bits.blockAddress := privateHeld.privateSlotAddress
+  privateRequest.bits.accessKind := RtMemAccessKind.Shared
+  privateRequest.bits.isWrite := true.B
+  privateRequest.bits.data := privateHeld.privateDelta.data
+  privateRequest.bits.byteMask := privateHeld.privateDelta.byteMask
+  privateRequest.bits.fragmentValid := privateHeld.privateDelta.fragmentValid
+  privateRequest.bits.destinationKind := RtMemDestinationKind.PrivateCommit
+  privateRequest.bits.ownerRequestIndex := privateHeld.ownerRequestIndex
+  private val privateOwner = Reg(UInt(params.widths.requestIndexBits.W))
+  private val privateFragments = Reg(UInt(4.W))
+  when(privateRequest.fire) {
+    privateOwner := privateHeld.ownerRequestIndex
+    privateFragments := privateHeld.privateDelta.fragmentValid
+    privateHeld := 0.U.asTypeOf(privateHeld)
+    privateState := privateWait
+  }
 
-  io.privateResponse.ready := privateState === privateWait &&
+  privateResponse.ready := privateState === privateWait &&
     privateAckQueue.io.enq.ready && !faultValid
-  when(io.privateResponse.fire) {
-    val responseOkay = io.privateResponse.bits.isWriteAck &&
-      io.privateResponse.bits.destinationKind === RtMemDestinationKind.PrivateCommit &&
-      io.privateResponse.bits.ownerRequestIndex === privateHeld.ownerRequestIndex &&
-      io.privateResponse.bits.fragmentValid === privateHeld.privateDelta.fragmentValid &&
-      !io.privateResponse.bits.accessFault
+  when(privateResponse.fire) {
+    val responseOkay = privateResponse.bits.isWriteAck &&
+      privateResponse.bits.destinationKind === RtMemDestinationKind.PrivateCommit &&
+      privateResponse.bits.ownerRequestIndex === privateOwner &&
+      privateResponse.bits.fragmentValid === privateFragments &&
+      !privateResponse.bits.accessFault
     when(responseOkay) {
       privateAckQueue.io.enq.valid := true.B
-      privateAckQueue.io.enq.bits.ownerRequestIndex := privateHeld.ownerRequestIndex
-      privateAckQueue.io.enq.bits.fragmentMask := privateHeld.privateDelta.fragmentValid
+      privateAckQueue.io.enq.bits.ownerRequestIndex := privateOwner
+      privateAckQueue.io.enq.bits.fragmentMask := privateFragments
       privateState := privateIdle
     }.otherwise {
       recordFault()
@@ -116,35 +141,36 @@ class RtPublicationEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
   private val boundaryFragment = boundaryByteAddress(6, 5)
   private val boundaryData = boundaryHeld.boundaryFacts.data >> (nextBoundarySector << 8)
   private val boundaryMask = boundaryHeld.boundaryFacts.byteMask >> (nextBoundarySector << 5)
-  io.globalRequest.valid := boundaryState === boundaryIssue &&
+  boundaryRequest.valid := boundaryState === boundaryIssue &&
     remainingBoundary.orR && !faultValid
-  io.globalRequest.bits := 0.U.asTypeOf(io.globalRequest.bits)
-  io.globalRequest.bits.blockAddress := boundaryByteAddress & "hffffff80".U
-  io.globalRequest.bits.isWrite := true.B
-  io.globalRequest.bits.data := (boundaryData(255, 0).pad(1024) <<
+  boundaryRequest.bits := 0.U.asTypeOf(boundaryRequest.bits)
+  boundaryRequest.bits.blockAddress := boundaryByteAddress & "hffffff80".U
+  boundaryRequest.bits.accessKind := RtMemAccessKind.Global
+  boundaryRequest.bits.isWrite := true.B
+  boundaryRequest.bits.data := (boundaryData(255, 0).pad(1024) <<
     (boundaryFragment << 8))(1023, 0)
-  io.globalRequest.bits.byteMask := (boundaryMask(31, 0).pad(128) <<
+  boundaryRequest.bits.byteMask := (boundaryMask(31, 0).pad(128) <<
     (boundaryFragment << 5))(127, 0)
-  io.globalRequest.bits.fragmentValid := (1.U(4.W) << boundaryFragment)(3, 0)
-  io.globalRequest.bits.destinationKind := RtMemDestinationKind.Boundary
-  io.globalRequest.bits.ownerRequestIndex := boundaryHeld.ownerRequestIndex
-  io.globalRequest.bits.destinationIndex := nextBoundarySector
-  when(io.globalRequest.fire) {
+  boundaryRequest.bits.fragmentValid := (1.U(4.W) << boundaryFragment)(3, 0)
+  boundaryRequest.bits.destinationKind := RtMemDestinationKind.Boundary
+  boundaryRequest.bits.ownerRequestIndex := boundaryHeld.ownerRequestIndex
+  boundaryRequest.bits.destinationIndex := nextBoundarySector
+  when(boundaryRequest.fire) {
     activeBoundarySector := nextBoundarySector
     boundaryState := boundaryWait
   }
 
-  io.globalResponse.ready := boundaryState === boundaryWait &&
+  boundaryResponse.ready := boundaryState === boundaryWait &&
     boundaryAckQueue.io.enq.ready && !faultValid
-  when(io.globalResponse.fire) {
+  when(boundaryResponse.fire) {
     val expectedFragment = ((boundaryHeld.boundaryFacts.pdsAddress +
       (activeBoundarySector << 5)) >> 5)(1, 0)
-    val responseOkay = io.globalResponse.bits.isWriteAck &&
-      io.globalResponse.bits.destinationKind === RtMemDestinationKind.Boundary &&
-      io.globalResponse.bits.ownerRequestIndex === boundaryHeld.ownerRequestIndex &&
-      io.globalResponse.bits.destinationIndex === activeBoundarySector &&
-      io.globalResponse.bits.fragmentValid === (1.U(4.W) << expectedFragment)(3, 0) &&
-      !io.globalResponse.bits.accessFault
+    val responseOkay = boundaryResponse.bits.isWriteAck &&
+      boundaryResponse.bits.destinationKind === RtMemDestinationKind.Boundary &&
+      boundaryResponse.bits.ownerRequestIndex === boundaryHeld.ownerRequestIndex &&
+      boundaryResponse.bits.destinationIndex === activeBoundarySector &&
+      boundaryResponse.bits.fragmentValid === (1.U(4.W) << expectedFragment)(3, 0) &&
+      !boundaryResponse.bits.accessFault
     when(responseOkay) {
       val sectorMask = (1.U(6.W) << activeBoundarySector)(5, 0)
       boundaryAckQueue.io.enq.valid := true.B

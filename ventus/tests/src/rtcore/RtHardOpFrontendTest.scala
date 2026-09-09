@@ -25,13 +25,14 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
     val placementValid = Input(Vec(params.warpCount, Bool()))
     val privateRegionBase = Input(Vec(params.warpCount, UInt(32.W)))
     val privateRegionLimit = Input(Vec(params.warpCount, UInt(32.W)))
-    val ownersQuiescent = Input(Vec(params.warpCount, Bool()))
     val completion = Flipped(Decoupled(new RtLaneCompletion(params)))
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resumeRequest = Decoupled(new RtResumeRequest(params))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
+    val traverseIssueEligible = Output(UInt(params.warpCount.W))
+    val releaseIssueEligible = Output(UInt(params.warpCount.W))
     val readyMask = Output(Vec(4, UInt(params.requestEntryCount.W)))
     val freeMask = Output(UInt(params.requestEntryCount.W))
   })
@@ -45,7 +46,6 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   frontend.io.placementValid := io.placementValid
   frontend.io.privateRegionBase := io.privateRegionBase
   frontend.io.privateRegionLimit := io.privateRegionLimit
-  frontend.io.ownersQuiescent := io.ownersQuiescent
   frontend.io.freeMask := store.io.freeMask
   frontend.io.controlRead := store.io.controlRead(0)
   store.io.readIndex(0) := frontend.io.controlReadIndex
@@ -63,7 +63,16 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   io.protocolFault <> frontend.io.protocolFault
   io.resumeRequest <> frontend.io.resumeRequest
   io.resident := frontend.io.resident
-  io.readyMask := store.io.readyMask
+  io.traverseIssueEligible := frontend.io.traverseIssueEligible
+  io.releaseIssueEligible := frontend.io.releaseIssueEligible
+  val readyProjection = Wire(Vec(4, Vec(params.requestEntryCount, Bool())))
+  for (target <- 0 until 4; entry <- 0 until params.requestEntryCount) {
+    val bank = entry % params.bankCount
+    val row = entry / params.bankCount
+    readyProjection(target)(entry) := store.io.bankReadyMask(target)(bank)(row)
+  }
+  for (target <- 0 until 4)
+    io.readyMask(target) := readyProjection(target).asUInt
   io.freeMask := store.io.freeMask
 }
 
@@ -97,7 +106,6 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.placementValid(warp).poke(true.B)
       dut.io.privateRegionBase(warp).poke("h1000".U)
       dut.io.privateRegionLimit(warp).poke("h2000".U)
-      dut.io.ownersQuiescent(warp).poke(true.B)
     }
     dut.io.completion.valid.poke(false.B)
     dut.io.completion.bits.requestControlIndex.poke(0.U)
@@ -212,12 +220,61 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       sendHeader(dut, RtHardOp.Release, mask = 0x05, destination = 0, pc = 0x84)
       sendBeat(dut, RtIssueAddressKind.Pds, 0x05,
         Seq(0x8000, 0, 0x8300, 0).map(BigInt(_)))
+
+      // The same warp cannot start a fresh traversal before validate+unbind.
+      dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+      dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+      dut.io.issueHeader.bits.destinationVreg.poke(10.U)
+      dut.io.issueHeader.bits.issuePc.poke("h88".U)
+      dut.io.issueHeader.bits.activeLaneMask.poke("h05".U)
+      dut.io.issueHeader.ready.expect(false.B)
       dut.clock.step()
       dut.io.releaseCompletion.valid.expect(true.B)
       dut.io.releaseCompletion.bits.issuePc.expect("h84".U)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+      dut.clock.step(2)
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+
+      // Post-commit notification backpressure cannot delay fresh admission.
+      dut.io.issueHeader.ready.expect(true.B)
+
       dut.io.releaseCompletion.ready.poke(true.B)
       dut.clock.step()
       dut.io.resident(0).state.expect(RtResidentState.Unbound)
+    }
+  }
+
+  "release with the wrong PDS binding preserves resident authority" in {
+    test(new RtHardOpFrontendHarness(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+
+      sendHeader(dut, RtHardOp.Traverse, mask = 0x01, destination = 3, pc = 0x90)
+      sendBeat(dut, RtIssueAddressKind.Pds, 0x01,
+        Seq(0x8000, 0, 0, 0).map(BigInt(_)))
+      sendBeat(dut, RtIssueAddressKind.Private, 0x01,
+        Seq(0x1000, 0, 0, 0).map(BigInt(_)))
+      dut.clock.step(2)
+      val request = dut.io.resident(0).laneRequestIndex(0).peek().litValue
+
+      completeLane(dut, lane = 0, request, result = 0x33, terminal = true)
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+
+      sendHeader(dut, RtHardOp.Release, mask = 0x01, destination = 0, pc = 0x94)
+      sendBeat(dut, RtIssueAddressKind.Pds, 0x01,
+        Seq(0x8004, 0, 0, 0).map(BigInt(_)))
+      dut.clock.step()
+
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.protocolFault.bits.cause.expect("h06".U)
+      dut.io.releaseCompletion.valid.expect(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.io.resident(0).originalBoundMask.expect("h01".U)
+      dut.io.resident(0).softwarePdsAddress(0).expect("h8000".U)
     }
   }
 

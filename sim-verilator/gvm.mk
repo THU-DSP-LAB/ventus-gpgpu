@@ -38,6 +38,7 @@ export VERILATOR_ROOT
 VLIB_VERILATOR = $(VERILATOR_ROOT)/bin/verilator
 VLIB_VERILATOR_COVERAGE = $(VERILATOR_ROOT)/bin/verilator_coverage
 endif
+VLIB_VERILATOR_SHARE = $(shell $(VLIB_VERILATOR) -getenv VERILATOR_ROOT)
 
 VLIB_TOP_MODULE ?= GPGPU_SimTop
 
@@ -83,6 +84,15 @@ VLIB_VERILATOR_OUTPUT = $(VLIB_DIR_BUILDOBJ)/libVdut.a
 VLIB_TARGET_NAME = VentusGVM
 VLIB_TARGET_PATH = $(VLIB_DIR_BUILDOBJ)
 VLIB_TARGET = $(VLIB_TARGET_PATH)/lib$(VLIB_TARGET_NAME).so
+
+# The simulator wrapper owns a VerilatedFstC pointer even when GVM waveform
+# generation is disabled.  Supply the generic FST runtime in no-trace builds;
+# otherwise the shared object retains unresolved VerilatedFst symbols and
+# cannot be loaded by the rtlsim driver.
+ifeq ($(GVM_TRACE),0)
+VLIB_FST_RUNTIME_SRC = $(VLIB_VERILATOR_SHARE)/include/verilated_fst_c.cpp
+VLIB_FST_RUNTIME_OBJ = $(VLIB_DIR_BUILDOBJ)/verilated_fst_runtime.o
+endif
 
 # API in these objects will be exported to shared library
 VLIB_OBJ_EXPORT = $(VLIB_SRC_CXX_EXPORT:%.cpp=$(VLIB_DIR_BUILDOBJ)/%.o)
@@ -194,10 +204,17 @@ $(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_CXX) $(VLIB_PMU_SNAPSHOT_INC)
 	@mkdir -p $(VLIB_DIR_BUILDOBJ)
 	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
 
-$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT)
+$(VLIB_FST_RUNTIME_OBJ): $(VLIB_FST_RUNTIME_SRC)
+	$(CXX) $(VLIB_CXXFLAGS) \
+	  -I$(VLIB_VERILATOR_SHARE)/include \
+	  -I$(VLIB_VERILATOR_SHARE)/include/vltstd \
+	  -c -o $@ $<
+
+$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT) $(VLIB_FST_RUNTIME_OBJ)
 	$(CXX) $(VLIB_CXXFLAGS) $(VLIB_LDFLAGS) -shared -o $@ \
 	  $(VLIB_OBJ_EXPORT) \
 	  $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a \
+	  $(VLIB_FST_RUNTIME_OBJ) \
 	  -lspdlog -lfmt -pthread -lpthread -lz -latomic $(VLIB_LDLIBS) \
 	  -lgvmref -L$(GVM_REF_DIR) -Wl,--enable-new-dtags -Wl,-rpath,'$$ORIGIN'
 	ln -sf $(abspath $(VLIB_TARGET)) $(VLIB_DIR_BUILD)/libVentusGVM.so

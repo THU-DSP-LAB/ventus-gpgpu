@@ -35,7 +35,7 @@ class DCachePerLaneAddr extends Bundle{
 }
 
 class DCacheCoreReq_np extends Bundle{
-  val instrId = UInt(log2Up(lsu_nMshrEntry).W)
+  val instrId = UInt(memory_requester_tag_bits.W)
 //  val isWrite = Bool()
   val tag = UInt(dcache_TagBits.W)
   val setIdx = UInt(dcache_SetIdxBits.W)
@@ -48,7 +48,7 @@ class DCacheCoreReq_np extends Bundle{
 }
 
 class DCacheCoreRsp_np extends Bundle{
-  val instrId = UInt(log2Up(lsu_nMshrEntry).W)
+  val instrId = UInt(memory_requester_tag_bits.W)
   val data = Vec(num_thread, UInt(xLen.W))
 //  val ctrl = new Bundle{
 //    val mem_cmd = UInt(2.W)
@@ -65,7 +65,7 @@ class ShareMemPerLaneAddr_np extends Bundle{
 }
 class ShareMemCoreReq_np extends Bundle{
   //val ctrlAddr = new Bundle{
-  val instrId = UInt(log2Up(lsu_nMshrEntry).W)
+  val instrId = UInt(memory_requester_tag_bits.W)
   val isWrite = Bool()//Vec(NLanes, Bool())
   //val tag = UInt(dcache_TagBits.W)
   val setIdx = UInt(log2Ceil(sharedmem_depth).W)
@@ -74,7 +74,7 @@ class ShareMemCoreReq_np extends Bundle{
 }
 
 class ShareMemCoreRsp_np extends Bundle{
-  val instrId = UInt(log2Up(lsu_nMshrEntry).W)
+  val instrId = UInt(memory_requester_tag_bits.W)
   val data = Vec(num_thread, UInt(xLen.W))
   val activeMask = Vec(num_thread, Bool())//UInt(NLanes.W)
 }
@@ -158,9 +158,9 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
                   Mux(reg_save.ctrl.isvec,
                     reg_save.in1(x) + Mux(reg_save.ctrl.mop===0.U,
                       x.asUInt<<2,
-                      Mux(reg_save.ctrl.mop===3.U,
-                        reg_save.in2(x),
-                        x.asUInt*reg_save.in2(x))
+                      Mux(reg_save.ctrl.mop===2.U,
+                        x.asUInt*reg_save.in2(x),
+                        reg_save.in2(x))
                     ),
                     reg_save.in1(0) + reg_save.in2(0)
                   )

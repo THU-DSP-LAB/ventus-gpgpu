@@ -53,20 +53,34 @@ class FloatRegFileBank extends Module  {
   val internalMask = Wire(Vec(num_thread, Bool()))
   val bypassSignal = Wire(Bool())
   bypassSignal := RegNext((io.rsidx === io.rdidx) & io.rdwen, false.B)
+  val zeroVec = VecInit(Seq.fill(num_thread)(0.U(xLen.W)))
+  val zeroMask = VecInit(Seq.fill(num_thread)(false.B))
+  val bypassData = RegNext(io.rd, zeroVec)
+  val bypassMask = RegNext(io.rdwmask, zeroMask)
   io.v0 := WireInit(VecInit.fill(num_thread)(~(0.U(xLen.W))))
   internalMask:=io.rdwmask
 
   if (!GVM_ENABLED) {
     val regs = SyncReadMem(NUMBER_VGPR_SLOTS/num_bank, Vec(num_thread,UInt(xLen.W)))  //Register files of all warps are divided to number of bank
-    io.rs := Mux(bypassSignal, RegNext(io.rd, VecInit(Seq.fill(num_thread)(0.U(xLen.W)))), regs.read(io.rsidx))
+    val readData = regs.read(io.rsidx)
+    for (lane <- 0 until num_thread) {
+      // A same-address forwarding event must obey the vector write mask.
+      // Forwarding the whole functional-unit result corrupts inactive lanes
+      // across a divergent path even though the masked memory write is valid.
+      io.rs(lane) := Mux(bypassSignal && bypassMask(lane),
+        bypassData(lane), readData(lane))
+    }
     when (io.rdwen) {
       regs.write(io.rdidx, io.rd, internalMask)
     }
   }
   else {
     val regs_gvm = RegInit(VecInit(Seq.fill(NUMBER_VGPR_SLOTS / num_bank)(VecInit(Seq.fill(num_thread)(0.U(xLen.W))))))
-    val zeroVec = VecInit(Seq.fill(num_thread)(0.U(xLen.W)))
-    io.rs := Mux(bypassSignal, RegNext(io.rd, zeroVec), RegNext(regs_gvm(io.rsidx), zeroVec))
+    val readData = RegNext(regs_gvm(io.rsidx), zeroVec)
+    for (lane <- 0 until num_thread) {
+      io.rs(lane) := Mux(bypassSignal && bypassMask(lane),
+        bypassData(lane), readData(lane))
+    }
     when (io.rdwen) {
       for (laneIdx <- 0 until num_thread) {
         when (io.rdwmask(laneIdx)) {

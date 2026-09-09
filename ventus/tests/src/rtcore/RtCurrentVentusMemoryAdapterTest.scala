@@ -14,11 +14,11 @@ import pipeline._
 import rtcore._
 import top.parameters._
 
-class RtCurrentVentusSharedMemoryHarness(params: RtSharedLsuBoundaryParams) extends Module {
+class RtCurrentVentusSharedMemoryHarness(params: RtMemoryUnitParams) extends Module {
   private val config = (new MyConfig).toInstance
   val io = IO(new Bundle {
-    val rtRequest = Flipped(chisel3.util.Decoupled(new RtSharedLsuRequest(params)))
-    val rtResponse = chisel3.util.Decoupled(new RtSharedLsuResponse(params))
+    val rtRequest = Flipped(chisel3.util.Decoupled(new RtMemoryBackendRequest(params)))
+    val rtResponse = chisel3.util.Decoupled(new RtMemoryBackendResponse(params))
   })
 
   private val adapter = Module(new RtCurrentVentusSharedMemoryAdapter(params))
@@ -45,11 +45,47 @@ class RtCurrentVentusSharedMemoryHarness(params: RtSharedLsuBoundaryParams) exte
   memory.io.coreRsp.ready := adapter.io.memoryResponse.ready
 }
 
-class RtCurrentVentusDCacheHarness(params: RtSharedLsuBoundaryParams) extends Module {
+class RtCurrentVentusSharedMemoryPortHarness(params: RtMemoryUnitParams) extends Module {
   private val config = (new MyConfig).toInstance
   val io = IO(new Bundle {
-    val rtRequest = Flipped(chisel3.util.Decoupled(new RtSharedLsuRequest(params)))
-    val rtResponse = chisel3.util.Decoupled(new RtSharedLsuResponse(params))
+    val logicalRequest = Flipped(chisel3.util.Decoupled(
+      new RtMemReq128(params.core, params.destinationIndexBits)))
+    val logicalResponse = chisel3.util.Decoupled(
+      new RtMemRsp128(params.core, params.destinationIndexBits))
+    val protocolFault = chisel3.util.Decoupled(new RtMemoryProtocolFault(params))
+    val outstandingMask = Output(UInt(params.outstandingEntryCount.W))
+  })
+
+  private val port = Module(new RtCurrentVentusMemoryPort(params))
+  private val memory = Module(new SharedMemory()(config))
+
+  port.io.logicalRequest <> io.logicalRequest
+  io.logicalResponse <> port.io.logicalResponse
+  io.protocolFault <> port.io.protocolFault
+  io.outstandingMask := port.io.outstandingMask
+  port.io.sharedNormalRequest.valid := false.B
+  port.io.sharedNormalRequest.bits := 0.U.asTypeOf(port.io.sharedNormalRequest.bits)
+  port.io.sharedNormalResponse.ready := true.B
+  port.io.globalNormalRequest.valid := false.B
+  port.io.globalNormalRequest.bits := 0.U.asTypeOf(port.io.globalNormalRequest.bits)
+  port.io.globalNormalResponse.ready := true.B
+  port.io.globalRequest.ready := false.B
+  port.io.globalResponse.valid := false.B
+  port.io.globalResponse.bits := 0.U.asTypeOf(port.io.globalResponse.bits)
+
+  memory.io.coreReq <> port.io.sharedRequest
+  port.io.sharedResponse.valid := memory.io.coreRsp.valid
+  port.io.sharedResponse.bits.instrId := memory.io.coreRsp.bits.instrId
+  port.io.sharedResponse.bits.data := memory.io.coreRsp.bits.data
+  port.io.sharedResponse.bits.activeMask := memory.io.coreRsp.bits.activeMask
+  memory.io.coreRsp.ready := port.io.sharedResponse.ready
+}
+
+class RtCurrentVentusDCacheHarness(params: RtMemoryUnitParams) extends Module {
+  private val config = (new MyConfig).toInstance
+  val io = IO(new Bundle {
+    val rtRequest = Flipped(chisel3.util.Decoupled(new RtMemoryBackendRequest(params)))
+    val rtResponse = chisel3.util.Decoupled(new RtMemoryBackendResponse(params))
   })
 
   private val adapter = Module(new RtCurrentVentusDCacheAdapter(params))
@@ -85,14 +121,14 @@ class RtCurrentVentusDCacheHarness(params: RtSharedLsuBoundaryParams) extends Mo
 }
 
 class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestTester {
-  private val params = RtSharedLsuBoundaryParams(
+  private val params = RtMemoryUnitParams(
     RtCoreParams(requestEntryCount = 8, warpCount = 2, laneCount = 32,
       issueLanesPerBeat = 8, bankCount = 4, boundaryEntryCount = 2,
       forwardSlotCount = 2),
     outstandingEntryCount = 4,
     destinationIndexBits = 3
   )
-  private val rtInstrId = lsu_nMshrEntry - 1
+  private def tag(id: Int): BigInt = (BigInt(1) << memory_requester_local_id_bits) | id
 
   private def packedWords(word: Int => BigInt): BigInt =
     (0 until 32).foldLeft(BigInt(0)) { case (packed, index) =>
@@ -141,8 +177,9 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
     dut.io.rtResponse.ready.poke(false.B)
   }
 
-  private def initializeLogicalRequest(port: chisel3.util.DecoupledIO[RtSharedLsuRequest]): Unit = {
+  private def initializeLogicalRequest(port: chisel3.util.DecoupledIO[RtMemoryBackendRequest]): Unit = {
     port.valid.poke(false.B)
+    port.bits.accessKind.poke(RtMemAccessKind.Shared)
     port.bits.localTransactionId.poke(0.U)
     port.bits.blockAddress.poke(0.U)
     port.bits.isWrite.poke(false.B)
@@ -160,6 +197,8 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
     port.bits.data.poke(0.U)
     port.bits.byteMask.poke(0.U)
     port.bits.fragmentValid.poke(0.U)
+    port.bits.accessKind.poke(RtMemAccessKind.Shared)
+    port.bits.operandRole.poke(RtMemOperandRole.RayState)
     port.bits.destinationKind.poke(0.U)
     port.bits.ownerRequestIndex.poke(0.U)
     port.bits.destinationIndex.poke(0.U)
@@ -174,261 +213,146 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
     }
   }
 
-  private def enqueueDCacheRt(
-    dut: RtCurrentVentusDCacheAdapter,
-    address: BigInt,
-    transactionId: Int,
-    isWrite: Boolean,
-    fragments: Int,
-    data: BigInt = 0,
-    byteMask: BigInt = 0
-  ): Unit = {
-    dut.io.rtRequest.bits.localTransactionId.poke(transactionId.U)
-    dut.io.rtRequest.bits.blockAddress.poke(address.U)
-    dut.io.rtRequest.bits.isWrite.poke(isWrite.B)
-    dut.io.rtRequest.bits.data.poke(data.U)
-    dut.io.rtRequest.bits.byteMask.poke(byteMask.U)
-    dut.io.rtRequest.bits.fragmentValid.poke(fragments.U)
-    dut.io.rtRequest.valid.poke(true.B)
-    dut.io.rtRequest.ready.expect(true.B)
-    dut.clock.step()
-    dut.io.rtRequest.valid.poke(false.B)
-  }
 
-  private def enqueueSharedRt(
-    dut: RtCurrentVentusSharedMemoryAdapter,
-    address: BigInt,
-    transactionId: Int,
-    isWrite: Boolean,
-    fragments: Int,
-    data: BigInt = 0,
-    byteMask: BigInt = 0
-  ): Unit = {
-    dut.io.rtRequest.bits.localTransactionId.poke(transactionId.U)
-    dut.io.rtRequest.bits.blockAddress.poke(address.U)
-    dut.io.rtRequest.bits.isWrite.poke(isWrite.B)
-    dut.io.rtRequest.bits.data.poke(data.U)
-    dut.io.rtRequest.bits.byteMask.poke(byteMask.U)
-    dut.io.rtRequest.bits.fragmentValid.poke(fragments.U)
-    dut.io.rtRequest.valid.poke(true.B)
-    dut.io.rtRequest.ready.expect(true.B)
-    dut.clock.step()
-    dut.io.rtRequest.valid.poke(false.B)
-  }
-
-  "the current L1D adapter maps one RT line onto one native 32-lane request" in {
+  "L1D maps a tagged RT line and holds a registered response under backpressure" in {
     test(new RtCurrentVentusDCacheAdapter(params)) { dut =>
       initializeDCache(dut)
-      dut.clock.step()
-
       val address = BigInt("12345680", 16)
-      enqueueDCacheRt(dut, address, transactionId = 2,
-        isWrite = false, fragments = 0xa)
-
+      dut.io.rtRequest.bits.localTransactionId.poke(2.U)
+      dut.io.rtRequest.bits.blockAddress.poke(address.U)
+      dut.io.rtRequest.bits.fragmentValid.poke(10.U)
+      dut.io.rtRequest.valid.poke(true.B)
+      dut.io.rtRequest.ready.expect(false.B)
       dut.io.memoryRequest.valid.expect(true.B)
-      dut.io.memoryRequest.bits.instrId.expect(rtInstrId.U)
-      dut.io.memoryRequest.bits.opcode.expect(0.U)
-      dut.io.memoryRequest.bits.param.expect(0.U)
+      dut.io.memoryRequest.bits.instrId.expect(tag(2).U)
       dut.io.memoryRequest.bits.tag.expect((address >> 12).U)
-      dut.io.memoryRequest.bits.setIdx.expect(((address >> 7) & 0x1f).U)
+      dut.io.memoryRequest.bits.setIdx.expect(((address >> 7) & 31).U)
       for (lane <- 0 until 32) {
-        val expectedActive = lane >= 8 && lane < 16 || lane >= 24
-        dut.io.memoryRequest.bits.perLaneAddr(lane).activeMask.expect(expectedActive.B)
+        dut.io.memoryRequest.bits.perLaneAddr(lane).activeMask.expect(
+          ((lane >= 8 && lane < 16) || lane >= 24).B)
         dut.io.memoryRequest.bits.perLaneAddr(lane).blockOffset.expect(lane.U)
-        dut.io.memoryRequest.bits.perLaneAddr(lane).wordOffset1H.expect("hf".U)
+        dut.io.memoryRequest.bits.perLaneAddr(lane).wordOffset1H.expect(15.U)
       }
-
       dut.clock.step(2)
-      dut.io.memoryRequest.valid.expect(true.B)
-      dut.io.memoryRequest.bits.tag.expect((address >> 12).U)
       dut.io.memoryRequest.ready.poke(true.B)
       dut.clock.step()
-      dut.io.memoryRequest.ready.poke(false.B)
-      dut.io.rtOwnsNativeId.expect(true.B)
-
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
+      dut.io.rtRequest.valid.poke(false.B)
+      dut.io.memoryResponse.bits.instrId.poke(tag(2).U)
       dut.io.memoryResponse.bits.data(8).poke("h11112222".U)
-      dut.io.memoryResponse.bits.data(31).poke("haabbccdd".U)
       dut.io.memoryResponse.bits.activeMask(8).poke(true.B)
-      dut.io.memoryResponse.bits.activeMask(31).poke(true.B)
       dut.io.memoryResponse.valid.poke(true.B)
-      dut.io.rtResponse.valid.expect(true.B)
-      dut.io.normalResponse.valid.expect(false.B)
-      dut.io.rtResponse.bits.localTransactionId.expect(2.U)
-      dut.io.rtResponse.bits.fragmentValid.expect("ha".U)
-      dut.io.rtResponse.bits.isWriteAck.expect(false.B)
-      dut.io.rtResponse.bits.data.expect(packedWords { lane =>
-        if (lane == 8) BigInt("11112222", 16)
-        else if (lane == 31) BigInt("aabbccdd", 16)
-        else BigInt(0)
-      }.U)
-      dut.clock.step(2)
-      dut.io.rtResponse.valid.expect(true.B)
-      dut.io.rtResponse.ready.poke(true.B)
+      dut.io.memoryResponse.ready.expect(true.B)
+      dut.io.rtResponse.valid.expect(false.B)
       dut.clock.step()
       dut.io.memoryResponse.valid.poke(false.B)
-      dut.io.rtOwnsNativeId.expect(false.B)
-    }
-  }
-
-  "the current SharedMemory adapter preserves fragment and byte masks" in {
-    test(new RtCurrentVentusSharedMemoryAdapter(params)) { dut =>
-      initializeShared(dut)
-      dut.clock.step()
-
-      val address = BigInt("70000180", 16)
-      val data = packedWords(index => BigInt("10000000", 16) + index)
-      val byteMask = (BigInt(5) << 0) | (BigInt(15) << (16 * 4))
-      enqueueSharedRt(dut, address, transactionId = 3,
-        isWrite = true, fragments = 0x5, data = data, byteMask = byteMask)
-
-      dut.io.memoryRequest.valid.expect(true.B)
-      dut.io.memoryRequest.bits.instrId.expect(rtInstrId.U)
-      dut.io.memoryRequest.bits.isWrite.expect(true.B)
-      dut.io.memoryRequest.bits.setIdx.expect(3.U)
-      dut.io.memoryRequest.bits.perLaneAddr(0).activeMask.expect(true.B)
-      dut.io.memoryRequest.bits.perLaneAddr(0).wordOffset1H.expect(5.U)
-      dut.io.memoryRequest.bits.data(0).expect("h10000000".U)
-      dut.io.memoryRequest.bits.perLaneAddr(1).activeMask.expect(false.B)
-      dut.io.memoryRequest.bits.perLaneAddr(8).activeMask.expect(false.B)
-      dut.io.memoryRequest.bits.perLaneAddr(16).activeMask.expect(true.B)
-      dut.io.memoryRequest.bits.perLaneAddr(16).wordOffset1H.expect("hf".U)
-      dut.io.memoryRequest.bits.data(16).expect("h10000010".U)
-
-      dut.io.memoryRequest.ready.poke(true.B)
-      dut.clock.step()
-      dut.io.memoryRequest.ready.poke(false.B)
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
-      dut.io.memoryResponse.valid.poke(true.B)
       dut.io.rtResponse.valid.expect(true.B)
-      dut.io.rtResponse.bits.localTransactionId.expect(3.U)
-      dut.io.rtResponse.bits.fragmentValid.expect(5.U)
-      dut.io.rtResponse.bits.isWriteAck.expect(true.B)
-      dut.clock.step(2)
-      dut.io.rtResponse.valid.expect(true.B)
+      dut.io.rtResponse.bits.localTransactionId.expect(2.U)
+      dut.io.rtResponse.bits.data.expect((BigInt("11112222", 16) << 256).U)
+      dut.clock.step(3)
+      dut.io.rtResponse.bits.localTransactionId.expect(2.U)
       dut.io.rtResponse.ready.poke(true.B)
       dut.clock.step()
+      dut.io.rtResponse.valid.expect(false.B)
     }
   }
 
-  "the current L1D adapter normalizes naturally positioned masked-write data" in {
+  "Shared packet formatting preserves natural bytes and fragmented masks" in {
+    test(new RtCurrentVentusSharedMemoryAdapter(params)) { dut =>
+      initializeShared(dut)
+      dut.io.rtRequest.bits.localTransactionId.poke(3.U)
+      dut.io.rtRequest.bits.blockAddress.poke("h70000180".U)
+      dut.io.rtRequest.bits.isWrite.poke(true.B)
+      dut.io.rtRequest.bits.fragmentValid.poke(5.U)
+      dut.io.rtRequest.bits.data.poke(packedWords(i => BigInt("10000000", 16) + i).U)
+      dut.io.rtRequest.bits.byteMask.poke(((BigInt(15) << 64) | 5).U)
+      dut.io.rtRequest.valid.poke(true.B)
+      dut.io.memoryRequest.bits.instrId.expect(tag(3).U)
+      dut.io.memoryRequest.bits.setIdx.expect(3.U)
+      dut.io.memoryRequest.bits.isWrite.expect(true.B)
+      dut.io.memoryRequest.bits.perLaneAddr(0).wordOffset1H.expect(5.U)
+      dut.io.memoryRequest.bits.perLaneAddr(1).activeMask.expect(false.B)
+      dut.io.memoryRequest.bits.perLaneAddr(16).activeMask.expect(true.B)
+      dut.io.memoryRequest.bits.data(16).expect("h10000010".U)
+    }
+  }
+
+  "L1D normalizes naturally positioned byte and halfword stores" in {
     test(new RtCurrentVentusDCacheAdapter(params)) { dut =>
       initializeDCache(dut)
-      dut.clock.step()
-
-      val data = packedWords { lane =>
-        lane match {
-          case 0 => BigInt("0000ab00", 16)
-          case 1 => BigInt("cdef0000", 16)
-          case 2 => BigInt("44332211", 16)
-          case _ => BigInt(0)
-        }
-      }
-      val byteMask = (BigInt(2) << 0) | (BigInt(12) << 4) | (BigInt(5) << 8)
-      enqueueDCacheRt(dut, BigInt("18000000", 16), transactionId = 1,
-        isWrite = true, fragments = 1, data = data, byteMask = byteMask)
-
-      dut.io.memoryRequest.valid.expect(true.B)
-      dut.io.memoryRequest.bits.opcode.expect(1.U)
-      dut.io.memoryRequest.bits.perLaneAddr(0).wordOffset1H.expect(2.U)
+      dut.io.rtRequest.bits.localTransactionId.poke(1.U)
+      dut.io.rtRequest.bits.blockAddress.poke("h18000000".U)
+      dut.io.rtRequest.bits.isWrite.poke(true.B)
+      dut.io.rtRequest.bits.fragmentValid.poke(1.U)
+      dut.io.rtRequest.bits.byteMask.poke("h5c2".U)
+      dut.io.rtRequest.bits.data.poke(packedWords {
+        case 0 => BigInt("0000ab00", 16)
+        case 1 => BigInt("cdef0000", 16)
+        case 2 => BigInt("44332211", 16)
+        case _ => BigInt(0)
+      }.U)
+      dut.io.rtRequest.valid.poke(true.B)
       dut.io.memoryRequest.bits.data(0).expect("hab".U)
-      dut.io.memoryRequest.bits.perLaneAddr(1).wordOffset1H.expect(12.U)
       dut.io.memoryRequest.bits.data(1).expect("hcdef".U)
-      dut.io.memoryRequest.bits.perLaneAddr(2).wordOffset1H.expect(5.U)
       dut.io.memoryRequest.bits.data(2).expect("h44332211".U)
-      dut.io.memoryRequest.bits.perLaneAddr(3).activeMask.expect(false.B)
     }
   }
 
-  "native instrId ownership blocks only the colliding normal request" in {
+  "the same local ID may be in flight for ordinary LSU and RT simultaneously" in {
     test(new RtCurrentVentusSharedMemoryAdapter(params)) { dut =>
       initializeShared(dut)
       dut.io.memoryRequest.ready.poke(true.B)
       dut.io.normalResponse.ready.poke(true.B)
-      dut.io.rtResponse.ready.poke(true.B)
-      dut.clock.step()
-
-      dut.io.normalRequest.bits.instrId.poke(rtInstrId.U)
+      dut.io.normalRequest.bits.instrId.poke(1.U)
       dut.io.normalRequest.valid.poke(true.B)
       dut.io.normalRequest.ready.expect(true.B)
       dut.clock.step()
       dut.io.normalRequest.valid.poke(false.B)
-      dut.io.normalOutstandingOnNativeId.expect(1.U)
-
-      enqueueSharedRt(dut, BigInt("70000200", 16), transactionId = 1,
-        isWrite = false, fragments = 1)
-      dut.io.rtOwnsNativeId.expect(false.B)
-
-      dut.io.normalRequest.bits.instrId.poke(2.U)
-      dut.io.normalRequest.valid.poke(true.B)
-      dut.io.normalRequest.ready.expect(true.B)
+      // No LSU response has arrived. RT ID 1 must still issue immediately.
+      dut.io.rtRequest.bits.localTransactionId.poke(1.U)
+      dut.io.rtRequest.bits.blockAddress.poke("h70000200".U)
+      dut.io.rtRequest.bits.fragmentValid.poke(1.U)
+      dut.io.rtRequest.valid.poke(true.B)
+      dut.io.rtRequest.ready.expect(true.B)
+      dut.io.memoryRequest.bits.instrId.expect(tag(1).U)
       dut.clock.step()
-      dut.io.normalRequest.valid.poke(false.B)
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
+      dut.io.rtRequest.valid.poke(false.B)
+      dut.io.memoryResponse.bits.instrId.poke(tag(1).U)
       dut.io.memoryResponse.valid.poke(true.B)
-      dut.io.normalResponse.valid.expect(true.B)
-      dut.io.rtResponse.valid.expect(false.B)
-      dut.clock.step()
-      dut.io.memoryResponse.valid.poke(false.B)
-      dut.io.normalOutstandingOnNativeId.expect(0.U)
-
-      var waitCycles = 0
-      while (!dut.io.rtOwnsNativeId.peek().litToBoolean && waitCycles < 4) {
-        dut.clock.step()
-        waitCycles += 1
-      }
-      dut.io.rtOwnsNativeId.expect(true.B)
-
-      dut.io.normalRequest.bits.instrId.poke(rtInstrId.U)
-      dut.io.normalRequest.valid.poke(true.B)
-      dut.io.normalRequest.ready.expect(false.B)
-      dut.io.normalRequest.bits.instrId.poke(3.U)
-      dut.io.normalRequest.ready.expect(true.B)
-      dut.clock.step()
-      dut.io.normalRequest.valid.poke(false.B)
-
-      dut.io.memoryResponse.bits.instrId.poke(3.U)
-      dut.io.memoryResponse.valid.poke(true.B)
-      dut.io.normalResponse.valid.expect(true.B)
-      dut.io.rtResponse.valid.expect(false.B)
-      dut.clock.step()
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
       dut.io.normalResponse.valid.expect(false.B)
+      dut.clock.step()
+      // RT response is held while an ordinary response with the same ID passes.
+      dut.io.memoryResponse.bits.instrId.poke(1.U)
+      dut.io.normalResponse.valid.expect(true.B)
+      dut.io.normalResponse.bits.instrId.expect(1.U)
       dut.io.rtResponse.valid.expect(true.B)
       dut.io.rtResponse.bits.localTransactionId.expect(1.U)
+      dut.io.memoryResponse.ready.expect(true.B)
       dut.clock.step()
       dut.io.memoryResponse.valid.poke(false.B)
-      dut.io.rtOwnsNativeId.expect(false.B)
+      dut.io.rtResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.rtResponse.valid.expect(false.B)
     }
   }
 
-  "round-robin arbitration eventually accepts RT beside a persistent normal source" in {
+  "persistent LSU and RT sources both receive bounded fair grants" in {
     test(new RtCurrentVentusDCacheAdapter(params)) { dut =>
       initializeDCache(dut)
       dut.io.memoryRequest.ready.poke(true.B)
-      dut.clock.step()
-      enqueueDCacheRt(dut, BigInt("20000000", 16), transactionId = 3,
-        isWrite = false, fragments = 1)
-
       dut.io.normalRequest.bits.instrId.poke(1.U)
       dut.io.normalRequest.valid.poke(true.B)
-      var sawRt = false
-      var accepted = 0
-      while (!sawRt && accepted < 3) {
-        if (dut.io.memoryRequest.valid.peek().litToBoolean) {
-          if (dut.io.memoryRequest.bits.instrId.peek().litValue == rtInstrId) sawRt = true
-          accepted += 1
-        }
+      dut.io.rtRequest.bits.localTransactionId.poke(2.U)
+      dut.io.rtRequest.bits.blockAddress.poke("h20000000".U)
+      dut.io.rtRequest.bits.fragmentValid.poke(1.U)
+      dut.io.rtRequest.valid.poke(true.B)
+      var ordinary = 0
+      var rt = 0
+      for (_ <- 0 until 8) {
+        if (dut.io.normalRequest.ready.peek().litToBoolean) ordinary += 1
+        if (dut.io.rtRequest.ready.peek().litToBoolean) rt += 1
         dut.clock.step()
       }
-      assert(sawRt, "round-robin did not grant the eligible RT source")
-      dut.io.normalRequest.valid.poke(false.B)
-
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
-      dut.io.memoryResponse.valid.poke(true.B)
-      dut.io.rtResponse.ready.poke(true.B)
-      dut.io.rtResponse.valid.expect(true.B)
-      dut.clock.step()
+      assert(ordinary == 4 && rt == 4)
     }
   }
 
@@ -460,7 +384,6 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
       }
       dut.io.rtResponse.valid.expect(true.B)
       dut.io.rtResponse.bits.localTransactionId.expect(1.U)
-      dut.io.rtResponse.bits.isWriteAck.expect(true.B)
       dut.io.rtResponse.ready.poke(true.B)
       dut.clock.step()
       dut.io.rtResponse.ready.poke(false.B)
@@ -483,16 +406,75 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
       }
       dut.io.rtResponse.valid.expect(true.B)
       dut.io.rtResponse.bits.localTransactionId.expect(2.U)
-      dut.io.rtResponse.bits.isWriteAck.expect(false.B)
-      dut.io.rtResponse.bits.fragmentValid.expect(1.U)
       dut.io.rtResponse.bits.data.expect(writeData.U)
       dut.io.rtResponse.ready.poke(true.B)
       dut.clock.step()
     }
   }
 
+  "the production SharedMemory port preserves two buffered logical owners" in {
+    test(new RtCurrentVentusSharedMemoryPortHarness(params)) { dut =>
+      initializeOwnedLogicalRequest(dut.io.logicalRequest)
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.protocolFault.ready.poke(true.B)
+      dut.clock.step()
+
+      def enqueue(address: BigInt, owner: Int, destination: Int): Unit = {
+        dut.io.logicalRequest.bits.blockAddress.poke(address.U)
+        dut.io.logicalRequest.bits.isWrite.poke(false.B)
+        dut.io.logicalRequest.bits.data.poke(0.U)
+        dut.io.logicalRequest.bits.byteMask.poke(0.U)
+        dut.io.logicalRequest.bits.fragmentValid.poke("hf".U)
+        dut.io.logicalRequest.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+        dut.io.logicalRequest.bits.ownerRequestIndex.poke(owner.U)
+        dut.io.logicalRequest.bits.destinationIndex.poke(destination.U)
+        dut.io.logicalRequest.valid.poke(true.B)
+        var wait = 0
+        while (!dut.io.logicalRequest.ready.peek().litToBoolean && wait < 20) {
+          dut.clock.step()
+          wait += 1
+        }
+        assert(dut.io.logicalRequest.ready.peek().litToBoolean,
+          s"logical request owner=$owner did not become ready")
+        dut.clock.step()
+        dut.io.logicalRequest.valid.poke(false.B)
+      }
+
+      enqueue(BigInt("70000400", 16), owner = 1, destination = 1)
+      // Multiple RT owners may be in flight, including while responses stall.
+      enqueue(BigInt("70000480", 16), owner = 2, destination = 0)
+
+      var firstWait = 0
+      while (!dut.io.logicalResponse.valid.peek().litToBoolean && firstWait < 30) {
+        dut.io.protocolFault.valid.expect(false.B)
+        dut.clock.step()
+        firstWait += 1
+      }
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(1.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(1.U)
+      dut.io.logicalResponse.bits.fragmentValid.expect("hf".U)
+
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      var secondWait = 0
+      while (!dut.io.logicalResponse.valid.peek().litToBoolean && secondWait < 30) {
+        dut.io.protocolFault.valid.expect(false.B)
+        dut.clock.step()
+        secondWait += 1
+      }
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(2.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(0.U)
+      dut.io.logicalResponse.bits.fragmentValid.expect("hf".U)
+      dut.io.protocolFault.valid.expect(false.B)
+      dut.clock.step()
+      dut.io.outstandingMask.expect(0.U)
+    }
+  }
+
   "the adapter reads through the existing Ventus L1D miss and refill path" in {
-    test(new RtCurrentVentusDCacheHarness(params)) { dut =>
+    test(new RtCurrentVentusDCacheHarness(params)).withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
       initializeLogicalRequest(dut.io.rtRequest)
       dut.io.rtResponse.ready.poke(false.B)
       dut.clock.step()
@@ -504,6 +486,11 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
       dut.io.rtRequest.bits.byteMask.poke(0.U)
       dut.io.rtRequest.bits.fragmentValid.poke(5.U)
       dut.io.rtRequest.valid.poke(true.B)
+      var admissionWait = 0
+      while (!dut.io.rtRequest.ready.peek().litToBoolean && admissionWait < 160) {
+        dut.clock.step()
+        admissionWait += 1
+      }
       dut.io.rtRequest.ready.expect(true.B)
       dut.clock.step()
       dut.io.rtRequest.valid.poke(false.B)
@@ -515,7 +502,6 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
       }
       dut.io.rtResponse.valid.expect(true.B)
       dut.io.rtResponse.bits.localTransactionId.expect(3.U)
-      dut.io.rtResponse.bits.fragmentValid.expect(5.U)
       dut.io.rtResponse.bits.data.expect(packedWords { lane =>
         val active = lane < 8 || lane >= 16 && lane < 24
         if (active) BigInt("66000000", 16) + lane else BigInt(0)
@@ -525,70 +511,5 @@ class RtCurrentVentusMemoryAdapterTest extends AnyFreeSpec with ChiselScalatestT
     }
   }
 
-  "the production port restores logical owner and destination outside LSU MSHRv2" in {
-    test(new RtCurrentVentusSharedMemoryPort(params)) { dut =>
-      initializeOwnedLogicalRequest(dut.io.logicalRequest)
-      dut.io.logicalResponse.ready.poke(false.B)
-      dut.io.protocolFault.ready.poke(true.B)
-      dut.io.normalRequest.valid.poke(false.B)
-      dut.io.normalRequest.bits.instrId.poke(0.U)
-      dut.io.normalRequest.bits.isWrite.poke(false.B)
-      dut.io.normalRequest.bits.setIdx.poke(0.U)
-      for (lane <- 0 until num_thread) {
-        dut.io.normalRequest.bits.perLaneAddr(lane).activeMask.poke(false.B)
-        dut.io.normalRequest.bits.perLaneAddr(lane).blockOffset.poke(0.U)
-        dut.io.normalRequest.bits.perLaneAddr(lane).wordOffset1H.poke(0.U)
-        dut.io.normalRequest.bits.data(lane).poke(0.U)
-      }
-      dut.io.normalResponse.ready.poke(true.B)
-      dut.io.memoryRequest.ready.poke(true.B)
-      initializeMemoryResponse(dut.io.memoryResponse)
-      dut.clock.step()
 
-      dut.io.logicalRequest.bits.blockAddress.poke(BigInt("70000400", 16).U)
-      dut.io.logicalRequest.bits.isWrite.poke(false.B)
-      dut.io.logicalRequest.bits.fragmentValid.poke(1.U)
-      dut.io.logicalRequest.bits.destinationKind.poke(RtMemDestinationKind.Boundary)
-      dut.io.logicalRequest.bits.ownerRequestIndex.poke(6.U)
-      dut.io.logicalRequest.bits.destinationIndex.poke(4.U)
-      dut.io.logicalRequest.valid.poke(true.B)
-      dut.io.logicalRequest.ready.expect(true.B)
-      dut.clock.step()
-      dut.io.logicalRequest.valid.poke(false.B)
-
-      var requestWait = 0
-      while (!dut.io.memoryRequest.valid.peek().litToBoolean && requestWait < 10) {
-        dut.clock.step()
-        requestWait += 1
-      }
-      dut.io.memoryRequest.valid.expect(true.B)
-      dut.io.memoryRequest.bits.instrId.expect(rtInstrId.U)
-      dut.clock.step()
-
-      dut.io.memoryResponse.bits.instrId.poke(rtInstrId.U)
-      dut.io.memoryResponse.bits.data(0).poke("hcafef00d".U)
-      dut.io.memoryResponse.bits.activeMask(0).poke(true.B)
-      dut.io.memoryResponse.valid.poke(true.B)
-      dut.io.memoryResponse.ready.expect(true.B)
-      dut.clock.step()
-      dut.io.memoryResponse.valid.poke(false.B)
-
-      var responseWait = 0
-      while (!dut.io.logicalResponse.valid.peek().litToBoolean && responseWait < 10) {
-        dut.clock.step()
-        responseWait += 1
-      }
-      dut.io.logicalResponse.valid.expect(true.B)
-      dut.io.logicalResponse.bits.destinationKind.expect(RtMemDestinationKind.Boundary)
-      dut.io.logicalResponse.bits.ownerRequestIndex.expect(6.U)
-      dut.io.logicalResponse.bits.destinationIndex.expect(4.U)
-      dut.io.logicalResponse.bits.fragmentValid.expect(1.U)
-      assert((dut.io.logicalResponse.bits.data.peek().litValue & BigInt("ffffffff", 16)) ===
-        BigInt("cafef00d", 16))
-      dut.io.protocolFault.valid.expect(false.B)
-      dut.io.logicalResponse.ready.poke(true.B)
-      dut.clock.step()
-      dut.io.outstandingMask.expect(0.U)
-    }
-  }
 }

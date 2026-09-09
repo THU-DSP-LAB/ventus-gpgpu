@@ -17,6 +17,7 @@ class RtOperationSlotArrayTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.reserve.valid.poke(false.B)
     dut.io.reserve.bits.ownerRequestIndex.poke(0.U)
     dut.io.reserve.bits.privateRequiredMask.poke(0.U)
+    dut.io.reserve.bits.privateIssuedMask.poke(0.U)
     dut.io.reserve.bits.globalRequiredMask.poke(0.U)
     dut.io.progress.valid.poke(false.B)
     dut.io.progress.bits.slotIndex.poke(0.U)

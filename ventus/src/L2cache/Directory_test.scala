@@ -102,6 +102,12 @@ class Directory_test(params: InclusiveCacheParameters_lite) extends Module
     val flush_invalidate_src=Input(UInt(params.source_bits.W))
     // nn64k-007 Phase 4.5 迭代6: mixed 落空撤销线（Scheduler→Directory），见 ResvClear_lite。
     val resv_clear = Flipped(Valid(new ResvClear_lite(params)))
+    // srad-004 Phase 4.5 A''': hit-reservation clear 回传（SourceD→Scheduler→Directory）。
+    // SourceD io.d.fire 时，若该 entry 是 hit 且 opcode∈{Get,Put*}，回传 (set,way) 递减 hitRefCount。
+    val hit_resv_clear = Flipped(Valid(new ResvClear_lite(params)))
+    // A refill targeting a way with an outstanding hit must wait until SourceD
+    // has consumed the hit data from BankedStore.
+    val write_hit_hazard = Output(Bool())
  //   val finish_issue =Output(Bool())
   })
 
@@ -147,8 +153,13 @@ class Directory_test(params: InclusiveCacheParameters_lite) extends Module
   val flushDone = flushCount===((params.cache.sets*params.cache.ways).asUInt-1.U)
 
   val status_reg =Reg(Vec(params.cache.sets,new Directory_status(params)))
-  val flush_set =flushCount/params.cache.ways.asUInt
-  val flush_way =(flushCount%params.cache.ways.asUInt)
+  // flushCount carries one terminal bit so completion can be observed by the
+  // following pipeline stage. Keep that bit for control, but never use it as
+  // part of a dynamic Vec index.
+  val flush_set_raw = flushCount / params.cache.ways.asUInt
+  val flush_way_raw = flushCount % params.cache.ways.asUInt
+  val flush_set = flush_set_raw(params.setBits - 1, 0)
+  val flush_way = flush_way_raw(params.wayBits - 1, 0)
   val regout = cc_dir.io.r.resp.data //
   val ways = regout.asTypeOf(Vec(params.cache.ways,new DirectoryEntry_lite(params)))
   val flush_tag =ways(flush_way).tag
@@ -189,7 +200,14 @@ class Directory_test(params: InclusiveCacheParameters_lite) extends Module
       when(!wipeDone) {
         status_reg(i).valid(j) := false.B
         status_reg(i).dirty(j) := false.B
-      }.elsewhen(flush_issue && ((i*params.cache.ways+j).asUInt === flushCount)){
+      }.elsewhen(flush_issue && ((i*params.cache.ways+j).asUInt === flushCount) && !status_reg(i).dirty(j)){
+        // B-2(lud-002/srad Bug C): clean entry 立即清(无脏, 无写回, 无需等 io.result.fire)。
+        when(is_invalidate){
+          status_reg(i).valid(j) :=false.B
+        }
+      }.elsewhen(io.result.fire && io.result.bits.flush && io.result.bits.set===i.asUInt && io.result.bits.way===j.asUInt){
+        // B-2(lud-002/srad Bug C): dirty flush entry 仅在写回 fire 那拍清(用 result 身份 set/way, fire-gated)。
+        // 替原无条件清(撞 dir_result_buffer 满未 fire 仍清 → 脏写回永久 DROP → DRAM stale)。emission 全保持 baseline RegNext 不动。
         when(is_invalidate){
           status_reg(i).valid(j) :=false.B
         }
@@ -253,6 +271,29 @@ for(i<- 0 until params.cache.sets){
   val reservation = RegInit(VecInit(Seq.fill(params.cache.sets)(0.U(params.cache.ways.W))))
   val will_alloc_victim = io.result.fire && !io.result.bits.hit && !io.result.bits.flush && !not_replace
 
+  // srad-004 Phase 4.5 A''': hit-way reservation (hitRefCount 32×16×4bit)。
+  // 机制: hit 命中 way 从 directory lookup 到 SourceD io.d.fire 的窗口内（最长 ~18cyc 受 refill starve），
+  // 该 way 可被同 set miss victim 选中 → fill 覆盖 hit 正引用的 BankedStore 格 → WAR。
+  // 修法: hit result.fire 时 increment hitRefCount(set)(way)；io.d.fire 一次 decrement（one-shot）。
+  // hitBusyVec 并入 resvVec → victim chooser（:286-288 一行不改）自动收窄。
+  // 详见 bugs/srad-004/checkpoint_3_rtl_dive.md 迭代2-4。
+  val W_HITREF = 4  // capacity: dir_result_buffer depth=4 + SourceD 在途 ≈ 1; W=4 余量足
+  val hitRefCount = RegInit(VecInit(Seq.fill(params.cache.sets)(
+                      VecInit(Seq.fill(params.cache.ways)(0.U(W_HITREF.W))))))
+  // 只在真正经 SourceD 读/写 hit way 的 opcode 上 set reservation（排除 flush→Hint 孤儿路径）
+  val hitUsesWay = io.result.bits.opcode === Get ||
+                   io.result.bits.opcode === PutFullData ||
+                   io.result.bits.opcode === PutPartialData
+  val will_resv_hit = io.result.fire && io.result.bits.hit && !io.result.bits.flush && hitUsesWay
+  val writeHitsHeldWay = hitRefCount(io.write.bits.set)(io.write.bits.way).orR
+  // Interlock same-set fills for the result cycle. This lets a hit establish
+  // hitRefCount before a write can alter the tag/data used by that result and
+  // avoids feeding result.bits.hit back into io.write.valid.
+  val writeSharesResultSet = io.result.valid && (io.result.bits.set === io.write.bits.set)
+  io.write_hit_hazard := writeHitsHeldWay || writeSharesResultSet
+  // hitBusyVec: LSB=way0，与 reservation/hits 等全程约定一致
+  val hitBusyVec = VecInit((0 until params.cache.ways).map(w => hitRefCount(set)(w).orR)).asUInt
+
   // bfs4096-010 fix A（触发层）: victim 选择优先填 invalid way（invalid-first）。
   //   根因: 原 `victimWay = victim_LFSR(...)` 纯 LFSR 随机, 不查 status_reg(set).valid,
   //         即便 set 还有空闲(invalid) way 也可能盲选中 valid+dirty way 当 victim →
@@ -270,7 +311,8 @@ for(i<- 0 until params.cache.sets){
   //   (4) 全 reserved          : 占位 0.U(被 victim_stall 挡)
   val validVec      = status_reg(set).valid.asUInt
   val invalidVec    = (~validVec).asUInt
-  val resvVec       = reservation(set)
+  // srad-004 A''': resvVec 扩展含 hitBusyVec，victim 选择树(:286-288)一行不改
+  val resvVec       = reservation(set) | hitBusyVec
   val effInvalidVec = invalidVec & (~resvVec).asUInt
   val nonResvValid  = validVec   & (~resvVec).asUInt
   // mask-safe lfsr pick: lfsr∩mask 非空则选交集首位(伪随机), 否则 mask 首位; 输出恒 ∈ mask
@@ -342,16 +384,32 @@ for(i<- 0 until params.cache.sets){
   val flush_issue_regnext = RegNext(flush_issue, false.B)
   // nn64k-007 迭代6: victim_stall(codex#3 精确公式 + next-state)。occSetThisCyc 并入同拍刚预定的 way
   // (修 same-cycle hole); rdInvalidVec.orR 项修 mixed-state hole(有空 way 但全 reserved 时不踢 valid, 等填回)。
+  // srad-004 A''': occHitThisCyc 并入 occSetThisCyc；rdResvNext 并 hitBusyVecRd（确保同拍 will_resv_hit
+  // 后 victim_stall 立即看见占位，single-read-port 保证 hit/miss result 不同拍故 chooser 不需 occHit）。
   val rdSet         = io.read.bits.set
-  val occSetThisCyc = Mux(will_alloc_victim && (io.result.bits.set === rdSet),
-                          UIntToOH(io.result.bits.way, params.cache.ways), 0.U)
+  val occVictimThisCyc = Mux(will_alloc_victim && (io.result.bits.set === rdSet),
+                             UIntToOH(io.result.bits.way, params.cache.ways), 0.U)
+  val occHitThisCyc    = Mux(will_resv_hit    && (io.result.bits.set === rdSet),
+                             UIntToOH(io.result.bits.way, params.cache.ways), 0.U)
+  val occSetThisCyc    = occVictimThisCyc | occHitThisCyc
+  val hitBusyVecRd  = VecInit((0 until params.cache.ways).map(w => hitRefCount(rdSet)(w).orR)).asUInt
   val rdValidVec    = status_reg(rdSet).valid.asUInt
-  val rdResvNext    = reservation(rdSet) | occSetThisCyc
-  val rdInvalidVec  = (~rdValidVec).asUInt
+  // A miss result invalidates its selected victim at this clock edge. Model
+  // that transition while admitting the next pipelined read; otherwise a
+  // currently full set looks evictable even though it becomes
+  // invalid-and-reserved before that read reaches the result stage.
+  val rdValidNext   = rdValidVec & (~occVictimThisCyc).asUInt
+  val rdResvNext    = reservation(rdSet) | hitBusyVecRd | occSetThisCyc
+  val rdInvalidVec  = (~rdValidNext).asUInt
   val rdEffInvalid  = rdInvalidVec & (~rdResvNext).asUInt
-  val rdNonResvVal  = rdValidVec   & (~rdResvNext).asUInt
+  val rdNonResvVal  = rdValidNext  & (~rdResvNext).asUInt
   val victim_stall  = (rdEffInvalid === 0.U) && (rdInvalidVec.orR || (rdNonResvVal === 0.U))
-  io.read.ready := (((wipeDone && !io.write.fire) && !victim_stall) || (setQuash_1 && tagMatch_1)) && !flush_issue_reg  && io.result.ready//also fire when bypass
+  val writeBypass   = setQuash_1 && tagMatch_1
+  // A bypassed read can become a miss one cycle later if another fill replaces
+  // that way. It therefore needs the same victim-capacity admission as a
+  // normal read; otherwise the miss path can consume victimWay's placeholder.
+  io.read.ready := (((wipeDone && !io.write.fire) || writeBypass) && !victim_stall) &&
+                   !flush_issue_reg && io.result.ready
   io.result.valid := Mux(flush_issue_regnext, io.result.bits.last_flush|| RegNext(status_reg(flush_set).dirty(flush_way) && flush_issue, false.B), valid_signal)
 
   // bfs4096-004 fix: 把 io.result.bits 的 {hit, way, dirty, victim_tag} 4 个字段从纯组合
@@ -427,16 +485,52 @@ for(i<- 0 until params.cache.sets){
     val s   = Mux(io.result.bits.set     === i.asUInt, resv_set_oh,   0.U)
     val c_w = Mux(io.write.bits.set      === i.asUInt, resv_clr_w_oh, 0.U)
     val c_m = Mux(io.resv_clear.bits.set === i.asUInt, resv_clr_m_oh, 0.U)
+    val reservationNext = (reservation(i) & (~(c_w | c_m)).asUInt) | s
     when(!wipeDone) {
       reservation(i) := 0.U
     }.otherwise {
-      reservation(i) := (reservation(i) & (~(c_w | c_m)).asUInt) | s
+      reservation(i) := reservationNext
     }
   }
 
-  // nn64k-007 迭代6 诊断(non-fatal, 留痕不中断): victim_stall 若漏挡, will_alloc_victim 会落到
-  // placeholder 分支(2)(effInvalid=0 但 invalidVec≠0) → 把 reserved way 当 victim alloc。正确则永不打印。
-  when(will_alloc_victim && !effInvalidVec.orR && invalidVec.orR) {
-    printf(p"[RESV_PLACEHOLDER_ALLOC] set=${io.result.bits.set} way=${io.result.bits.way} (victim_stall leak)\n")
+  // Consuming the placeholder means admission failed to reserve a real way;
+  // continuing would permit an in-flight line to be overwritten silently.
+  val placeholderAlloc = will_alloc_victim && !effInvalidVec.orR && invalidVec.orR
+  when(placeholderAlloc) {
+    printf(p"[RESV_PLACEHOLDER_ALLOC] set=${io.result.bits.set} way=${io.result.bits.way} " +
+           p"valid=0x${Hexadecimal(validVec)} reservation=0x${Hexadecimal(reservation(set))} " +
+           p"hit_busy=0x${Hexadecimal(hitBusyVec)}\n")
+  }
+  assert(!placeholderAlloc,
+         "RESV_PLACEHOLDER_ALLOC: victim_stall admission leak")
+
+  // srad-004 A''': hitRefCount inc/dec（同拍 set+clear 安全）。
+  // set = will_resv_hit（result.fire hit Get/Put* 非 flush）→ +1；
+  // clear = io.hit_resv_clear（SourceD io.d.fire 回传，one-shot）→ -1。
+  // setInc/clrDec 各 ∈ {0,1}，正常运行下 next = cur+inc-dec ∈ [0,15] 不溢出；W_HITREF=4 容量
+  // = dir_result_buffer depth(4) + SourceD 在途，余量足。overflow(cur=15 仍 inc) / underflow(cur=0
+  // 仍 dec = clear 身份不匹配) 是"绝不应发生"的不变式，用 fatal assert 兜底（实测回归 0 fire），
+  // 故 (cur +& setInc - clrDec)(W_HITREF-1,0) 截断在正常运行下永不被触及（非饱和，但不变式保证不越界）。
+  for (i <- 0 until params.cache.sets) {
+    for (w <- 0 until params.cache.ways) {
+      val setInc = Mux(will_resv_hit &&
+                    io.result.bits.set === i.asUInt &&
+                    io.result.bits.way === w.asUInt, 1.U(W_HITREF.W), 0.U(W_HITREF.W))
+      val clrDec = Mux(io.hit_resv_clear.valid &&
+                    io.hit_resv_clear.bits.set === i.asUInt &&
+                    io.hit_resv_clear.bits.way === w.asUInt, 1.U(W_HITREF.W), 0.U(W_HITREF.W))
+      when(!wipeDone) {
+        hitRefCount(i)(w) := 0.U
+      }.otherwise {
+        val cur = hitRefCount(i)(w)
+        hitRefCount(i)(w) := (cur +& setInc - clrDec)(W_HITREF-1, 0)
+        // overflow: cur 已达上限(15)仍 inc → W_HITREF 估小 → fatal（不能 wrap 后续静默跑）
+        assert(!(setInc.orR && cur === ((1 << W_HITREF) - 1).U),
+               s"HITREF_OVERFLOW set=$i way=$w (hitRefCount saturated, W_HITREF too small)")
+        // underflow: cur=0 仍 dec → clear 多于 set（身份不匹配）→ fatal
+        assert(!(clrDec.orR && cur === 0.U),
+               s"HITREF_UNDERFLOW set=$i way=$w (clear without matching set)")
+      }
+    }
   }
 }

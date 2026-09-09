@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, log2Ceil}
+import chisel3.util.{Decoupled, Mux1H, log2Ceil}
 
 /** A deterministic round-robin Decoupled arbiter for RTcore control paths.
   *
@@ -29,12 +29,20 @@ class RtResettableRRArbiter[T <: Data](gen: T, count: Int) extends Module {
   private val selector = Module(new RtRoundRobinSelector(count, indexBits))
   selector.io.readyMask := VecInit(io.in.map(_.valid)).asUInt
 
+  private val selectedInputValid = Mux1H((0 until count).map { index =>
+    (selector.io.issue.bits === index.U) -> io.in(index).valid
+  })
+
   io.chosen := selector.io.issue.bits
-  io.out.valid := selector.io.issue.valid
+  // A held grant identifies a producer, not a transaction.  If that producer
+  // temporarily withdraws valid while the consumer is backpressured, the
+  // arbiter must not manufacture a transfer from its live bits.  The selected
+  // input and the selector therefore advance on the exact same handshake.
+  io.out.valid := selector.io.issue.valid && selectedInputValid
   io.out.bits := Mux(selector.io.issue.valid,
     VecInit(io.in.map(_.bits))(selector.io.issue.bits),
     0.U.asTypeOf(io.out.bits))
-  selector.io.issue.ready := io.out.ready
+  selector.io.issue.ready := io.out.ready && selectedInputValid
 
   for (index <- 0 until count) {
     io.in(index).ready := selector.io.issue.valid &&

@@ -1,0 +1,203 @@
+/*
+ * Copyright (c) 2026 International Innovation Center of Tsinghua University, Shanghai
+ * Ventus is licensed under Mulan PSL v2.
+ */
+package play.rtcore
+
+import chisel3._
+import chiseltest._
+import org.scalatest.freespec.AnyFreeSpec
+import rtcore._
+
+class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
+  private val params = RtMemoryUnitParams(
+    RtCoreParams(requestEntryCount = 8, warpCount = 2, laneCount = 8,
+      issueLanesPerBeat = 4, bankCount = 4, boundaryEntryCount = 2,
+      forwardSlotCount = 2),
+    outstandingEntryCount = 4,
+    destinationIndexBits = 3
+  )
+
+  private def initialize(dut: RtMemoryUnit): Unit = {
+    dut.io.logicalRequest.valid.poke(false.B)
+    dut.io.logicalRequest.bits.accessKind.poke(RtMemAccessKind.Shared)
+    dut.io.logicalRequest.bits.operandRole.poke(RtMemOperandRole.RayState)
+    dut.io.logicalRequest.bits.blockAddress.poke(0.U)
+    dut.io.logicalRequest.bits.isWrite.poke(false.B)
+    dut.io.logicalRequest.bits.data.poke(0.U)
+    dut.io.logicalRequest.bits.byteMask.poke(0.U)
+    dut.io.logicalRequest.bits.fragmentValid.poke(0.U)
+    dut.io.logicalRequest.bits.destinationKind.poke(0.U)
+    dut.io.logicalRequest.bits.ownerRequestIndex.poke(0.U)
+    dut.io.logicalRequest.bits.destinationIndex.poke(0.U)
+    dut.io.backendRequest.ready.poke(false.B)
+    dut.io.backendResponse.valid.poke(false.B)
+    dut.io.backendResponse.bits.localTransactionId.poke(0.U)
+    dut.io.backendResponse.bits.data.poke(0.U)
+    dut.io.backendResponse.bits.accessFault.poke(false.B)
+    dut.io.logicalResponse.ready.poke(false.B)
+    dut.io.protocolFault.ready.poke(false.B)
+  }
+
+  private def enqueue(
+    dut: RtMemoryUnit,
+    address: Int,
+    owner: Int,
+    destination: Int,
+    fragments: Int
+  ): BigInt = {
+    dut.io.logicalRequest.bits.accessKind.poke(RtMemAccessKind.Shared)
+    dut.io.logicalRequest.bits.operandRole.poke(RtMemOperandRole.RayState)
+    dut.io.logicalRequest.bits.blockAddress.poke(address.U)
+    dut.io.logicalRequest.bits.isWrite.poke(false.B)
+    dut.io.logicalRequest.bits.data.poke(0.U)
+    dut.io.logicalRequest.bits.byteMask.poke(0.U)
+    dut.io.logicalRequest.bits.fragmentValid.poke(fragments.U)
+    dut.io.logicalRequest.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+    dut.io.logicalRequest.bits.ownerRequestIndex.poke(owner.U)
+    dut.io.logicalRequest.bits.destinationIndex.poke(destination.U)
+    dut.io.logicalRequest.valid.poke(true.B)
+    dut.io.logicalRequest.ready.expect(true.B)
+    dut.clock.step()
+    dut.io.logicalRequest.valid.poke(false.B)
+    val transactionId = dut.io.backendRequest.bits.localTransactionId.peek().litValue
+    dut.io.backendRequest.valid.expect(true.B)
+    transactionId
+  }
+
+  private def acceptPhysical(dut: RtMemoryUnit): Unit = {
+    dut.io.backendRequest.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.backendRequest.ready.poke(false.B)
+  }
+
+  "owner and destination facts survive physical backpressure and out-of-order responses" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+
+      val firstId = enqueue(dut, address = 0x1000, owner = 3, destination = 5, fragments = 0x5)
+      dut.clock.step(2)
+      dut.io.backendRequest.valid.expect(true.B)
+      dut.io.backendRequest.bits.localTransactionId.expect(firstId.U)
+      dut.io.backendRequest.bits.blockAddress.expect("h1000".U)
+      acceptPhysical(dut)
+
+      val secondId = enqueue(dut, address = 0x1080, owner = 6, destination = 2, fragments = 0xa)
+      assert(firstId != secondId)
+      acceptPhysical(dut)
+
+      dut.io.backendResponse.bits.localTransactionId.poke(secondId.U)
+      dut.io.backendResponse.bits.data.poke("h1234".U)
+      dut.io.backendResponse.bits.accessFault.poke(false.B)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(6.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(2.U)
+      dut.io.logicalResponse.bits.fragmentValid.expect("ha".U)
+      dut.clock.step(2)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(6.U)
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.logicalResponse.ready.poke(false.B)
+
+      dut.io.backendResponse.bits.localTransactionId.poke(firstId.U)
+      dut.io.backendResponse.bits.data.poke("h5678".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(3.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(5.U)
+    }
+  }
+
+  "unknown or duplicate physical responses fail closed" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+      dut.io.backendResponse.bits.localTransactionId.poke(2.U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.io.backendResponse.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.protocolFault.bits.localTransactionId.expect(2.U)
+      dut.io.protocolFault.bits.cause.expect("h07".U)
+      dut.io.logicalResponse.valid.expect(false.B)
+      dut.io.outstandingMask.expect(0.U)
+    }
+  }
+
+  "one holding accepts consecutive packets and retains only metadata until reordered returns" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.io.backendRequest.ready.poke(true.B)
+      dut.io.logicalRequest.valid.poke(true.B)
+      val ids = scala.collection.mutable.ArrayBuffer.empty[BigInt]
+      for (i <- 0 until 4) {
+        dut.io.logicalRequest.bits.accessKind.poke((i % 2).U)
+        // A RayState may be placed in Global without changing its return role.
+        dut.io.logicalRequest.bits.operandRole.poke(RtMemOperandRole.RayState)
+        dut.io.logicalRequest.bits.blockAddress.poke((0x1000 + i * 128).U)
+        dut.io.logicalRequest.bits.ownerRequestIndex.poke(i.U)
+        dut.io.logicalRequest.bits.destinationIndex.poke(i.U)
+        dut.io.logicalRequest.bits.fragmentValid.poke((1 << i).U)
+        dut.io.logicalRequest.bits.isWrite.poke((i % 2 == 1).B)
+        dut.io.logicalRequest.bits.data.poke((BigInt(i + 1) << 900).U)
+        dut.io.logicalRequest.ready.expect(true.B)
+        if (i > 0) {
+          dut.io.backendRequest.valid.expect(true.B)
+          dut.io.backendRequest.bits.blockAddress.expect((0x1000 + (i - 1) * 128).U)
+          dut.io.backendRequest.bits.data.expect((BigInt(i) << 900).U)
+          dut.io.backendRequest.bits.accessKind.expect(((i - 1) % 2).U)
+          ids += dut.io.backendRequest.bits.localTransactionId.peek().litValue
+        }
+        dut.clock.step()
+      }
+      dut.io.logicalRequest.ready.expect(false.B) // metadata table full, not payload holding
+      ids += dut.io.backendRequest.bits.localTransactionId.peek().litValue
+      assert(ids.distinct.size == 4)
+      dut.io.logicalRequest.valid.poke(false.B)
+      dut.clock.step()
+      dut.io.backendRequest.valid.expect(false.B)
+      dut.io.outstandingMask.expect(15.U)
+      for (i <- Seq(3, 1, 2, 0)) {
+        dut.io.backendResponse.bits.localTransactionId.poke(ids(i).U)
+        dut.io.backendResponse.bits.data.poke((0x8000 + i).U)
+        dut.io.backendResponse.valid.poke(true.B)
+        dut.io.backendResponse.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.backendResponse.valid.poke(false.B)
+        dut.io.logicalResponse.valid.expect(true.B)
+        dut.io.logicalResponse.bits.ownerRequestIndex.expect(i.U)
+        dut.io.logicalResponse.bits.operandRole.expect(RtMemOperandRole.RayState)
+        dut.io.logicalResponse.bits.fragmentValid.expect((1 << i).U)
+        dut.io.logicalResponse.bits.isWriteAck.expect((i % 2 == 1).B)
+        dut.clock.step(2)
+        dut.io.logicalResponse.bits.data.expect((0x8000 + i).U)
+        dut.io.logicalResponse.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.logicalResponse.ready.poke(false.B)
+      }
+      dut.io.outstandingMask.expect(0.U)
+    }
+  }
+
+  "a response cannot retire an allocated packet before backend acceptance" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      val id = enqueue(dut, 0x1000, 2, 1, 1)
+      dut.io.backendResponse.bits.localTransactionId.poke(id.U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.valid.expect(false.B)
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.outstandingMask.expect((BigInt(1) << id.toInt).U)
+    }
+  }
+}

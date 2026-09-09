@@ -31,6 +31,7 @@ trait HasShareMemParameter extends HasL1CacheParameters {
   implicit val p: Parameters
 
   val shareMemParams = p(ShareMemParamsKey)
+  override def WIdBits: Int = memory_requester_tag_bits
 
 
   override def NSets: Int = shareMemParams.NSets

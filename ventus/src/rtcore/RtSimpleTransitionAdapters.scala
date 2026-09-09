@@ -11,8 +11,7 @@ private object RtSimpleTransitionLogic {
   def baseOffer(
     params: RtCoreParams,
     header: RtUnitResultHeader,
-    context: RtResultRouteContext,
-    pdsAddress: UInt
+    context: RtResultRouteContext
   ): RtTransitionOffer = {
     val offer = Wire(new RtTransitionOffer(params))
     offer := 0.U.asTypeOf(offer)
@@ -23,7 +22,6 @@ private object RtSimpleTransitionLogic {
     offer.header.stackControlNext := context.postPopStackControl
     offer.header.readyTargetNext := RtTarget.FrontierControl
     offer.header.privateUpdateKind := RtPrivateUpdateKind.None
-    offer.boundaryProjection.pdsBaseAddress := pdsAddress
     offer
   }
 
@@ -51,7 +49,6 @@ private object RtSimpleTransitionLogic {
 
   def fault(
     offer: RtTransitionOffer,
-    pdsAddress: UInt,
     producerKind: UInt,
     resultKind: UInt,
     faultFacts: UInt
@@ -62,7 +59,6 @@ private object RtSimpleTransitionLogic {
     offer.compactResult := RtCompactResult(RtCompactResult.FaultReason)
     offer.faultClass := faultFacts(103, 96)
     offer.boundaryProjection.kind := RtBoundaryProjectionKind.Fault
-    offer.boundaryProjection.pdsBaseAddress := pdsAddress
     offer.boundaryProjection.faultProducerKind := producerKind
     offer.boundaryProjection.faultResultKind := resultKind
     offer.boundaryProjection.faultClass := faultFacts(103, 96)
@@ -76,7 +72,6 @@ private object RtSimpleTransitionLogic {
 class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
   val io = IO(new Bundle {
     val result = Flipped(Decoupled(new RtNodeUnitResult(params)))
-    val pdsAddress = Input(UInt(32.W))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
 
@@ -91,10 +86,10 @@ class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
   private val needParent = activeLost && !result.recoveryFacts.root &&
     result.recoveryFacts.metadataValid && oldStack.stackCount === activeBottomCount
   private val offer = RtSimpleTransitionLogic.baseOffer(
-    params, result.header, context, io.pdsAddress)
+    params, result.header, context)
 
   when(kind === RtResultKind.FaultValue.U) {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind, result.faultFacts)
   }.elsewhen(kind === RtNodeResultKind.NoChildValue.U) {
     val next = Wire(new RtStackControlFields)
@@ -125,7 +120,7 @@ class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
         (parent.pad(1024) << (byteShift << 3))(1023, 0)
     }.otherwise {
       RtSimpleTransitionLogic.continueOrFinish(
-        offer, context, next, context.hotControlSnapshot(8))
+        offer, context, next, context.committedHit)
     }
   }.elsewhen(kind === RtNodeResultKind.SingleChildValue.U) {
     val child = result.payload.child(0)
@@ -180,7 +175,7 @@ class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
         (childEntry.pad(1024) << (byteShift << 3))(1023, 0)
     }
   }.otherwise {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind,
       Cat("h09".U(8.W), 0.U(96.W)))
   }
@@ -203,7 +198,6 @@ class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
 class RtPrimitiveSimpleAdapter(params: RtCoreParams) extends Module {
   val io = IO(new Bundle {
     val result = Flipped(Decoupled(new RtPrimitiveUnitResult(params)))
-    val pdsAddress = Input(UInt(32.W))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
 
@@ -213,10 +207,10 @@ class RtPrimitiveSimpleAdapter(params: RtCoreParams) extends Module {
   private val primitive = result.payload
   private val oldStack = RtStackControl.unpack(context.postPopStackControl)
   private val offer = RtSimpleTransitionLogic.baseOffer(
-    params, result.header, context, io.pdsAddress)
+    params, result.header, context)
 
   when(kind === RtResultKind.FaultValue.U) {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind, result.faultFacts)
   }.elsewhen(kind === RtPrimitiveResultKind.NoCandidateValue.U) {
     RtSimpleTransitionLogic.continueOrFinish(
@@ -229,7 +223,6 @@ class RtPrimitiveSimpleAdapter(params: RtCoreParams) extends Module {
     offer.boundaryProjection.kind := Mux(procedural,
       RtBoundaryProjectionKind.ProceduralCandidate,
       RtBoundaryProjectionKind.TriangleCandidate)
-    offer.boundaryProjection.pdsBaseAddress := io.pdsAddress
     offer.boundaryProjection.primitive := primitive
     offer.compactResult := Mux(procedural,
       RtCompactResult(RtCompactResult.IntersectionRequiredReason),
@@ -253,10 +246,9 @@ class RtPrimitiveSimpleAdapter(params: RtCoreParams) extends Module {
       ((context.hotControlSnapshot | (1.U << 8)).pad(1024) << (0x3c * 8))
     offer.header.boundaryFactsValid := true.B
     offer.boundaryProjection.kind := RtBoundaryProjectionKind.CommittedTriangle
-    offer.boundaryProjection.pdsBaseAddress := io.pdsAddress
     offer.boundaryProjection.primitive := primitive
   }.otherwise {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind, Cat("h09".U(8.W), 0.U(96.W)))
   }
 
@@ -270,7 +262,6 @@ class RtPrimitiveSimpleAdapter(params: RtCoreParams) extends Module {
 class RtInstanceSimpleAdapter(params: RtCoreParams) extends Module {
   val io = IO(new Bundle {
     val result = Flipped(Decoupled(new RtInstanceUnitResult(params)))
-    val pdsAddress = Input(UInt(32.W))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
 
@@ -278,15 +269,15 @@ class RtInstanceSimpleAdapter(params: RtCoreParams) extends Module {
   private val kind = result.header.resultKind
   private val stack = RtStackControl.unpack(result.context.postPopStackControl)
   private val offer = RtSimpleTransitionLogic.baseOffer(
-    params, result.header, result.context, io.pdsAddress)
+    params, result.header, result.context)
   when(kind === RtResultKind.FaultValue.U) {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind, result.faultFacts)
   }.elsewhen(kind === RtInstanceResultKind.NoBlasWorkValue.U) {
     RtSimpleTransitionLogic.continueOrFinish(
-      offer, result.context, stack, result.context.hotControlSnapshot(8))
+      offer, result.context, stack, result.context.committedHit)
   }.otherwise {
-    RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    RtSimpleTransitionLogic.fault(offer,
       result.header.producerKind, kind, Cat("h09".U(8.W), 0.U(96.W)))
   }
   when(io.result.valid) {
@@ -302,12 +293,11 @@ class RtInstanceSimpleAdapter(params: RtCoreParams) extends Module {
 class RtOperandFaultAdapter(params: RtCoreParams) extends Module {
   val io = IO(new Bundle {
     val result = Flipped(Decoupled(new RtOperandFaultResult(params)))
-    val pdsAddress = Input(UInt(32.W))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
   private val offer = RtSimpleTransitionLogic.baseOffer(
-    params, io.result.bits.header, io.result.bits.context, io.pdsAddress)
-  RtSimpleTransitionLogic.fault(offer, io.pdsAddress,
+    params, io.result.bits.header, io.result.bits.context)
+  RtSimpleTransitionLogic.fault(offer,
     io.result.bits.header.producerKind,
     io.result.bits.header.resultKind,
     io.result.bits.faultFacts)

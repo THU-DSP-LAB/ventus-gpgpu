@@ -12,14 +12,14 @@ import rtcore._
 
 private class RtInstanceEnterTestResult(params: RtCoreParams) extends Bundle {
   val header = new RtUnitResultHeader(params.widths)
-  val context = new RtResultRouteContext(params)
+  val context = new RtInstanceRouteContext
   val payload = new RtInstanceEnterPayload
   val faultFacts = UInt(104.W)
 }
 
 private class RtInstanceReturnTestResult(params: RtCoreParams) extends Bundle {
   val header = new RtUnitResultHeader(params.widths)
-  val context = new RtResultRouteContext(params)
+  val context = new RtInstanceRouteContext
   val payload = new RtInstanceReturnPayload
   val faultFacts = UInt(104.W)
 }
@@ -30,20 +30,15 @@ private class RtInstanceReturnTestResult(params: RtCoreParams) extends Bundle {
 private class RtComplexStackTypedHarness(params: RtCoreParams) extends Module {
   val io = IO(new Bundle {
     val nodeResult = Flipped(Decoupled(new RtNodeUnitResult(params)))
-    val nodePdsAddress = Input(UInt(32.W))
     val instanceEnter = Flipped(Decoupled(new RtInstanceEnterTestResult(params)))
     val instanceReturn = Flipped(Decoupled(new RtInstanceReturnTestResult(params)))
-    val instancePdsAddress = Input(UInt(32.W))
-    val frontierOperation = Flipped(Decoupled(new RtComputeOperand(params)))
-    val frontierPdsAddress = Input(UInt(32.W))
+    val frontierOperation = Flipped(Decoupled(new RtFrontierOperand(params)))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
 
   private val stack = Module(new RtComplexStackUnit(params, ingressDepth = 2))
   stack.io.nodeResult <> io.nodeResult
-  stack.io.nodePdsAddress := io.nodePdsAddress
   stack.io.frontierOperation <> io.frontierOperation
-  stack.io.frontierPdsAddress := io.frontierPdsAddress
   io.offer <> stack.io.offer
 
   private val takeEnter = io.instanceEnter.valid
@@ -62,7 +57,6 @@ private class RtComplexStackTypedHarness(params: RtCoreParams) extends Module {
   }
   io.instanceEnter.ready := stack.io.instanceResult.ready
   io.instanceReturn.ready := stack.io.instanceResult.ready && !takeEnter
-  stack.io.instancePdsAddress := io.instancePdsAddress
 }
 
 class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
@@ -112,12 +106,19 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
   }
 
   private def zeroContext(context: RtResultRouteContext): Unit = {
-    context.hardwareWarpId.poke(0.U)
-    context.laneId.poke(0.U)
     context.postPopStackControl.poke(0.U)
     context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
-    context.selectedFrontierEntry.poke(0.U)
-    context.hotControlSnapshot.poke(0.U)
+    context match {
+      case node: RtNodeRouteContext =>
+        node.selectedFrontierEntry.poke(0.U)
+        node.committedHit.poke(false.B)
+      case primitive: RtPrimitiveRouteContext => primitive.hotControlSnapshot.poke(0.U)
+      case instance: RtInstanceRouteContext =>
+        instance.triggeringInstanceRef.poke(0.U)
+        instance.cullMask.poke(0.U)
+        instance.committedHit.poke(false.B)
+      case _ =>
+    }
   }
 
   private def initialize(dut: RtComplexStackTypedHarness): Unit = {
@@ -141,7 +142,6 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       child.childSlot.poke(0.U)
     }
     dut.io.nodeResult.bits.faultFacts.poke(0.U)
-    dut.io.nodePdsAddress.poke("h2000".U)
     dut.io.instanceEnter.valid.poke(false.B)
     zeroHeader(dut.io.instanceEnter.bits.header)
     zeroContext(dut.io.instanceEnter.bits.context)
@@ -171,26 +171,13 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.instanceReturn.bits.payload.rootSentinel.poke(false.B)
     dut.io.instanceReturn.bits.payload.reservedZero.poke(0.U)
     dut.io.instanceReturn.bits.faultFacts.poke(0.U)
-    dut.io.instancePdsAddress.poke("h3000".U)
     dut.io.frontierOperation.valid.poke(false.B)
     dut.io.frontierOperation.bits.requestControlIndex.poke(0.U)
-    dut.io.frontierOperation.bits.control.hardwareWarpId.poke(0.U)
-    dut.io.frontierOperation.bits.control.laneId.poke(0.U)
-    dut.io.frontierOperation.bits.control.privateSlotAddress.poke(0.U)
-    dut.io.frontierOperation.bits.control.phase.poke(RtRequestPhase.Free)
-    dut.io.frontierOperation.bits.control.target.poke(RtTarget.FrontierControl)
-    dut.io.frontierOperation.bits.control.stackControl.poke(0.U)
-    dut.io.frontierOperation.bits.control.frontierSlotClass.foreach(_.poke(RtTarget.Node))
-    dut.io.frontierOperation.bits.privateData.poke(0.U)
-    dut.io.frontierOperation.bits.globalData.poke(0.U)
-    dut.io.frontierOperation.bits.auxiliaryData.poke(0.U)
+    dut.io.frontierOperation.bits.stackControl.poke(0.U)
+    dut.io.frontierOperation.bits.committedHit.poke(false.B)
     dut.io.frontierOperation.bits.selectedFrontierEntry.poke(0.U)
-    dut.io.frontierOperation.bits.diagnosticOverride.poke(false.B)
-    dut.io.frontierOperation.bits.resultKindCandidate.poke(0.U)
-    dut.io.frontierOperation.bits.rawPayload.poke(0.U)
     dut.io.frontierOperation.bits.accessFault.poke(false.B)
     dut.io.frontierOperation.bits.faultClass.poke(0.U)
-    dut.io.frontierPdsAddress.poke("h4000".U)
     dut.io.offer.ready.poke(false.B)
   }
 
@@ -200,12 +187,18 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     selected: BigInt,
     hotControl: BigInt = 0
   ): Unit = {
-    context.hardwareWarpId.poke(1.U)
-    context.laneId.poke(2.U)
     context.postPopStackControl.poke(stackControl.U)
     context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
-    context.selectedFrontierEntry.poke(selected.U)
-    context.hotControlSnapshot.poke(hotControl.U)
+    context match {
+      case node: RtNodeRouteContext =>
+        node.selectedFrontierEntry.poke(selected.U)
+        node.committedHit.poke(hotControl.testBit(8).B)
+      case instance: RtInstanceRouteContext =>
+        instance.triggeringInstanceRef.poke((selected & 0xffffffffL).U)
+        instance.cullMask.poke((hotControl & 0xff).U)
+        instance.committedHit.poke(hotControl.testBit(8).B)
+      case _ => fail("unexpected Stack context")
+    }
   }
 
   private def waitForOffer(dut: RtComplexStackTypedHarness, limit: Int = 12): Unit = {
@@ -216,6 +209,76 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     }
     assert(dut.io.offer.valid.peek().litToBoolean,
       s"complex Stack did not produce an offer within $limit cycles")
+  }
+
+  "packed Stack queue preserves interleaved typed owners under output backpressure" in {
+    test(new RtComplexStackTypedHarness(params)) { dut =>
+      initialize(dut)
+      val node = dut.io.nodeResult.bits
+      node.header.requestControlIndex.poke(1.U)
+      node.header.producerKind.poke(RtProducerKind.Node)
+      node.header.resultKind.poke(RtNodeResultKind.MultiChildValue.U)
+      pokeContext(node.context, stack(1, top = 2, currentValid = true, currentSlot = 3), 0x81)
+      node.frontierSnapshot.poke(frontierLine(Map(2 -> BigInt(0x301))).U)
+      node.recoveryFacts.root.poke(true.B)
+      node.recoveryFacts.metadataValid.poke(true.B)
+      node.payload.childCount.poke(2.U)
+      node.payload.childValidMask.poke(3.U)
+      node.payload.child(0).childRef.poke(0x102.U)
+      node.payload.child(0).childKind.poke(RtTarget.Primitive)
+      node.payload.child(1).childRef.poke(0x181.U)
+      val instance = dut.io.instanceReturn.bits
+      instance.header.requestControlIndex.poke(2.U)
+      instance.header.producerKind.poke(RtProducerKind.Instance)
+      instance.header.resultKind.poke(RtInstanceResultKind.ReturnTlasValue.U)
+      pokeContext(instance.context, stack(0, crossAs = true), 0x83, 0x1ab)
+      instance.payload.rootSentinel.poke(true.B)
+      dut.io.frontierOperation.bits.requestControlIndex.poke(3.U)
+      dut.io.frontierOperation.bits.stackControl.poke(0.U)
+      dut.io.frontierOperation.bits.committedHit.poke(false.B)
+      dut.io.nodeResult.valid.poke(true.B)
+      dut.io.instanceReturn.valid.poke(true.B)
+      dut.io.frontierOperation.valid.poke(true.B)
+      dut.io.nodeResult.ready.expect(true.B)
+      dut.io.instanceReturn.ready.expect(true.B)
+      dut.io.frontierOperation.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.nodeResult.valid.poke(false.B)
+      dut.io.instanceReturn.valid.poke(false.B)
+      dut.io.frontierOperation.valid.poke(false.B)
+      node.header.requestControlIndex.poke(7.U)
+      node.frontierSnapshot.poke(0.U)
+      node.payload.child(0).childRef.poke(0.U)
+      instance.header.requestControlIndex.poke(7.U)
+      instance.context.committedHit.poke(false.B)
+      dut.io.frontierOperation.bits.requestControlIndex.poke(7.U)
+      var observed = Set.empty[BigInt]
+      for (_ <- 0 until 3) {
+        waitForOffer(dut)
+        val owner = dut.io.offer.bits.header.requestControlIndex.peek().litValue
+        assert(!observed(owner))
+        for (_ <- 0 until 4) {
+          dut.io.offer.bits.header.requestControlIndex.expect(owner.U)
+          owner.toInt match {
+            case 1 =>
+              assert(outputEntry(dut, 5) == 0x102)
+              assert(outputEntry(dut, 4) == 0x181)
+              assert(outputEntry(dut, 3) == 0x301)
+            case 2 => dut.io.offer.bits.compactResult.expect(
+              RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+            case 3 => dut.io.offer.bits.compactResult.expect(
+              RtCompactResult(RtCompactResult.MissReason))
+            case _ => fail(s"unexpected packed queue owner $owner")
+          }
+          dut.clock.step()
+        }
+        observed += owner
+        dut.io.offer.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.offer.ready.poke(false.B)
+      }
+      assert(observed == Set(BigInt(1), BigInt(2), BigInt(3)))
+    }
   }
 
   "multi-child merge keeps near-first children above resident work" in {
@@ -419,13 +482,7 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       initialize(dut)
       val operation = dut.io.frontierOperation.bits
       operation.requestControlIndex.poke(2.U)
-      operation.control.hardwareWarpId.poke(1.U)
-      operation.control.laneId.poke(2.U)
-      operation.control.privateSlotAddress.poke("h1000".U)
-      operation.control.phase.poke(RtRequestPhase.Executing)
-      operation.control.target.poke(RtTarget.FrontierControl)
-      operation.control.stackControl.poke(stack(1, top = 2).U)
-      operation.control.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+      operation.stackControl.poke(stack(1, top = 2).U)
       operation.selectedFrontierEntry.poke(
         (frontier(BigInt("81", 16)) | (BigInt(1) << 39)).U)
       operation.accessFault.poke(false.B)
@@ -439,7 +496,6 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.offer.bits.header.resultKind.expect(RtResultKind.FaultValue.U)
       dut.io.offer.bits.header.transitionKind.expect(RtTransitionKind.Fault)
       dut.io.offer.bits.boundaryProjection.kind.expect(RtBoundaryProjectionKind.Fault)
-      dut.io.offer.bits.boundaryProjection.pdsBaseAddress.expect("h4000".U)
       dut.io.offer.bits.compactResult.expect(RtCompactResult(RtCompactResult.FaultReason))
     }
   }

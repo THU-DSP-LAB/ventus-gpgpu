@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, MuxLookup, PriorityEncoder}
+import chisel3.util.{Decoupled, MuxLookup, PriorityEncoder, RegEnable, Valid}
 
 /** Result Commit ingress, bounded wide-entry storage and fixed-index ACK
   * control.  No next-target operation slot is required for accepting or
@@ -23,6 +23,14 @@ class RtResultCommitControl(
     val resumeOffer = Flipped(Decoupled(new RtTransitionOffer(params)))
     val controlReadIndex = Output(UInt(params.widths.requestIndexBits.W))
     val controlRead = Input(new RtRequestControlEntry(params.widths))
+    // Combinational metadata lookup for this cycle's selected ingress only.
+    // A missing response stalls acceptance; ACK/finalize may select other rows.
+    val pdsLookup = Output(Valid(new Bundle {
+      val requestControlIndex = UInt(params.widths.requestIndexBits.W)
+      val hardwareWarpId = UInt(params.widths.warpIdBits.W)
+      val laneId = UInt(5.W)
+    }))
+    val pdsRead = Flipped(Valid(UInt(32.W)))
     val commitStateRead = Input(new RtRequestCommitState(params.widths))
     val controlWrite = Decoupled(new RtRequestControlStoreWrite(storeParams))
     val privatePublication = Decoupled(new RtCommitDataEntry(params))
@@ -107,11 +115,24 @@ class RtResultCommitControl(
       normalIngress.io.in(index).ready && eligible)
   }
   private val selectedIngressValid = faultIngress.io.out.valid || normalIngress.io.out.valid
-  private val selectedIngress = Mux(faultIngress.io.out.valid,
+  // Selection and Control qualification are separate from final acceptance.
+  // Upstream remains the payload owner until C2 fire; no extra wide FIFO.
+  private val prepareStage = RegInit(0.U(2.W))
+  private val heldAction = Reg(UInt(2.W)) // 0 finalize, 1 ACK, 2 ingress
+  private val heldOwner = Reg(UInt(params.widths.requestIndexBits.W))
+  private val heldPrivateAck = Reg(Bool())
+  private val heldFaultIngress = Reg(Bool())
+  private val useFaultIngress = Mux(prepareStage =/= 0.U,
+    heldFaultIngress, faultIngress.io.out.valid)
+  private val selectedIngress = Mux(useFaultIngress,
     faultIngress.io.out.bits, normalIngress.io.out.bits)
-  private val selectedResume = Mux(faultIngress.io.out.valid,
+  private val selectedResume = Mux(useFaultIngress,
     faultIngress.io.chosen === ingressCount.U,
     normalIngress.io.chosen === ingressCount.U)
+  // Only this controller allocates these entries; while C2 stalls, dispatch
+  // may free more entries but cannot consume either selected free entry.
+  private val preparedCommitIndex = RegEnable(freeCommitIndex, prepareStage === 1.U)
+  private val preparedBoundaryIndex = RegEnable(freeBoundaryIndex, prepareStage === 1.U)
 
   private val controlReadyMask = RegInit(0.U(params.requestEntryCount.W))
   private val controlFinalize = Module(new RtRoundRobinSelector(
@@ -120,17 +141,43 @@ class RtResultCommitControl(
   private val finalIndex = controlFinalize.io.issue.bits
   private val hasFinal = controlFinalize.io.issue.valid
   private val hasAck = io.privateAck.valid || io.boundaryAck.valid
-  private val selectPrivateAck = io.privateAck.valid
+  private val selectPrivateAck = Mux(prepareStage =/= 0.U,
+    heldPrivateAck, io.privateAck.valid)
   private val ackOwner = Mux(selectPrivateAck,
     io.privateAck.bits.ownerRequestIndex,
     io.boundaryAck.bits.ownerRequestIndex)
 
-  private val actionFinalize = hasFinal
-  private val actionAck = !hasFinal && hasAck
-  private val actionIngress = !hasFinal && !hasAck && selectedIngressValid
-  io.controlReadIndex := Mux(actionFinalize, finalIndex,
-    Mux(actionAck, ackOwner,
-      Mux(actionIngress, selectedIngress.header.requestControlIndex, 0.U)))
+  private val actionFinalize = prepareStage =/= 0.U && heldAction === 0.U
+  private val actionAck = prepareStage =/= 0.U && heldAction === 1.U
+  private val actionIngress = prepareStage =/= 0.U && heldAction === 2.U
+  io.controlReadIndex := heldOwner
+  when(prepareStage === 0.U && (hasFinal || hasAck || selectedIngressValid)) {
+    heldAction := Mux(hasFinal, 0.U, Mux(hasAck, 1.U, 2.U))
+    heldOwner := Mux(hasFinal, finalIndex,
+      Mux(hasAck, ackOwner, selectedIngress.header.requestControlIndex))
+    heldPrivateAck := io.privateAck.valid
+    heldFaultIngress := faultIngress.io.out.valid
+    prepareStage := 1.U
+  }
+
+  io.pdsLookup.valid := actionIngress && needsBoundary(selectedIngress)
+  io.pdsLookup.bits.requestControlIndex := io.controlReadIndex
+  io.pdsLookup.bits.hardwareWarpId := io.controlRead.hardwareWarpId
+  io.pdsLookup.bits.laneId := io.controlRead.laneId
+  private val ingressContextReady = !needsBoundary(selectedIngress) || io.pdsRead.valid
+  when(prepareStage === 1.U) {
+    when(!actionIngress || ingressContextReady) {
+      prepareStage := 2.U
+    }.elsewhen(hasFinal || hasAck) {
+      // An unavailable PDS lookup must not prevent older ACKs/finalize from
+      // borrowing this read port. The unaccepted ingress stays upstream.
+      prepareStage := 0.U
+    }
+  }
+  private val prepared = prepareStage === 2.U
+  when(actionIngress && !ingressContextReady && (hasFinal || hasAck)) {
+    prepareStage := 0.U
+  }
 
   private val faultValid = RegInit(false.B)
   private val fault = Reg(new RtProtocolFault(params.widths))
@@ -148,7 +195,7 @@ class RtResultCommitControl(
   private val ackPhaseLegal = Mux(selectPrivateAck,
     io.controlRead.phase === RtRequestPhase.CommitWait,
     io.controlRead.phase === RtRequestPhase.BoundaryWait)
-  private val ackLegal = ackMaskLegal && ackPhaseLegal
+  private val ackLegal = RegEnable(ackMaskLegal && ackPhaseLegal, prepareStage === 1.U)
 
   private val updatedAckState = Wire(new RtRequestCommitState(params.widths))
   updatedAckState := io.commitStateRead
@@ -179,18 +226,20 @@ class RtResultCommitControl(
   ingressCommitState.compactResult := selectedIngress.compactResult
   ingressCommitState.faultClass := selectedIngress.faultClass
   ingressCommitState.boundaryEntryValid := needsBoundary(selectedIngress)
-  ingressCommitState.boundaryEntryIndex := freeBoundaryIndex
+  ingressCommitState.boundaryEntryIndex := preparedBoundaryIndex
   // Registered fast-forward is an optional optimization and remains disabled.
   ingressCommitState.forwardSlotValid := false.B
 
   private val boundaryFormatter = Module(new RtBoundaryFormatter)
   boundaryFormatter.io.projection := selectedIngress.boundaryProjection
+  boundaryFormatter.io.pdsBaseAddress := io.pdsRead.bits
 
   private val finalCommit = io.commitStateRead
-  private val stageBoundary = actionFinalize &&
+  private val stageBoundaryRaw = actionFinalize &&
     io.controlRead.phase === RtRequestPhase.CommitWait &&
     finalCommit.privateAckPendingMask === 0.U &&
     finalCommit.boundaryEntryValid
+  private val stageBoundary = RegEnable(stageBoundaryRaw, prepareStage === 1.U)
   private val finalControl = Wire(new RtRequestControlEntry(params.widths))
   finalControl := io.controlRead
   finalControl.phase := Mux(stageBoundary,
@@ -210,11 +259,11 @@ class RtResultCommitControl(
       boundaryEntries(boundaryIndex).boundaryFacts.pdsSectorValid
   }
 
-  private val finalProducesCompletion = !stageBoundary &&
-    finalCommit.transitionKind =/= RtTransitionKind.NextTarget
-  io.completion.valid := actionFinalize && finalProducesCompletion &&
+  private val finalProducesCompletion = RegEnable(!stageBoundaryRaw &&
+    finalCommit.transitionKind =/= RtTransitionKind.NextTarget, prepareStage === 1.U)
+  io.completion.valid := prepared && actionFinalize && finalProducesCompletion &&
     io.controlWrite.ready
-  io.completion.bits.requestControlIndex := finalIndex
+  io.completion.bits.requestControlIndex := heldOwner
   io.completion.bits.hardwareWarpId := io.controlRead.hardwareWarpId
   io.completion.bits.laneId := io.controlRead.laneId(params.laneIndexBits - 1, 0)
   io.completion.bits.compactResult := finalCommit.compactResult
@@ -225,13 +274,12 @@ class RtResultCommitControl(
 
   private val finalizeCanWrite = !finalProducesCompletion || io.completion.ready
   private val ackCanWrite = ackLegal
-  io.controlWrite.valid :=
+  io.controlWrite.valid := prepared && (
     (actionFinalize && finalizeCanWrite) ||
       (actionAck && ackCanWrite) ||
-      actionIngress
+      (actionIngress && ingressContextReady))
   io.controlWrite.bits := 0.U.asTypeOf(io.controlWrite.bits)
-  io.controlWrite.bits.requestControlIndex := Mux(actionFinalize, finalIndex,
-    Mux(actionAck, ackOwner, selectedIngress.header.requestControlIndex))
+  io.controlWrite.bits.requestControlIndex := heldOwner
   io.controlWrite.bits.control := Mux(actionFinalize, finalControl,
     Mux(actionAck, io.controlRead, ingressStagedControl))
   io.controlWrite.bits.commitStateWriteEnable := true.B
@@ -239,13 +287,13 @@ class RtResultCommitControl(
     Mux(actionAck, updatedAckState, ingressCommitState))
   controlFinalize.io.issue.ready := io.controlWrite.fire && actionFinalize
 
-  private val ingressReady = actionIngress && io.controlWrite.ready
-  faultIngress.io.out.ready := ingressReady && faultIngress.io.out.valid
-  normalIngress.io.out.ready := ingressReady && !faultIngress.io.out.valid
+  private val ingressReady = prepared && actionIngress && ingressContextReady && io.controlWrite.ready
+  faultIngress.io.out.ready := ingressReady && useFaultIngress
+  normalIngress.io.out.ready := ingressReady && !useFaultIngress
 
-  io.privateAck.ready := actionAck && selectPrivateAck &&
+  io.privateAck.ready := prepared && actionAck && selectPrivateAck &&
     Mux(ackLegal, io.controlWrite.ready, !faultValid)
-  io.boundaryAck.ready := actionAck && !selectPrivateAck &&
+  io.boundaryAck.ready := prepared && actionAck && !selectPrivateAck &&
     Mux(ackLegal, io.controlWrite.ready, !faultValid)
 
   when(actionAck && !ackLegal && !faultValid) {
@@ -253,6 +301,7 @@ class RtResultCommitControl(
       io.privateAck.valid && io.privateAck.ready,
       io.boundaryAck.valid && io.boundaryAck.ready)
     when(invalidAckFire) {
+      prepareStage := 0.U
       fault := 0.U.asTypeOf(fault)
       fault.cause := "h08".U
       faultValid := true.B
@@ -260,8 +309,12 @@ class RtResultCommitControl(
   }
 
   when(io.controlWrite.fire) {
+    prepareStage := 0.U
+    assert(Mux(actionFinalize, finalIndex,
+      Mux(actionAck, ackOwner, selectedIngress.header.requestControlIndex)) === heldOwner,
+      "RT Commit prepared action changed owner before acceptance")
     when(actionIngress) {
-      val owner = selectedIngress.header.requestControlIndex
+      val owner = heldOwner
       assert((selectedResume &&
         io.controlRead.phase === RtRequestPhase.PausedForSoftware) ||
         (!selectedResume && (io.controlRead.phase === RtRequestPhase.Executing ||
@@ -273,16 +326,18 @@ class RtResultCommitControl(
         selectedIngress.header.transitionKind))
       assert(RtPrivateUpdateKind.isLegal(selectedIngress.header.privateUpdateKind))
       when(needsPrivate(selectedIngress)) {
-        commitValid(freeCommitIndex) := true.B
-        commitEntries(freeCommitIndex).ownerRequestIndex := owner
-        commitEntries(freeCommitIndex).privateSlotAddress := io.controlRead.privateSlotAddress
-        commitEntries(freeCommitIndex).privateDelta := selectedIngress.privateDelta
+        assert(!commitValid(preparedCommitIndex))
+        commitValid(preparedCommitIndex) := true.B
+        commitEntries(preparedCommitIndex).ownerRequestIndex := owner
+        commitEntries(preparedCommitIndex).privateSlotAddress := io.controlRead.privateSlotAddress
+        commitEntries(preparedCommitIndex).privateDelta := selectedIngress.privateDelta
       }
       when(needsBoundary(selectedIngress)) {
-        boundaryValid(freeBoundaryIndex) := true.B
-        boundaryArmed(freeBoundaryIndex) := false.B
-        boundaryEntries(freeBoundaryIndex).ownerRequestIndex := owner
-        boundaryEntries(freeBoundaryIndex).boundaryFacts := boundaryFormatter.io.facts
+        assert(!boundaryValid(preparedBoundaryIndex))
+        boundaryValid(preparedBoundaryIndex) := true.B
+        boundaryArmed(preparedBoundaryIndex) := false.B
+        boundaryEntries(preparedBoundaryIndex).ownerRequestIndex := owner
+        boundaryEntries(preparedBoundaryIndex).boundaryFacts := boundaryFormatter.io.facts
       }
       when(!needsPrivate(selectedIngress)) {
         controlReadyMask := controlReadyMask.bitSet(owner, true.B)
@@ -292,10 +347,10 @@ class RtResultCommitControl(
         updatedAckState.privateAckPendingMask === 0.U,
         updatedAckState.publicAckPendingMask === 0.U)
       when(nextPendingEmpty) {
-        controlReadyMask := controlReadyMask.bitSet(ackOwner, true.B)
+        controlReadyMask := controlReadyMask.bitSet(heldOwner, true.B)
       }
     }.elsewhen(actionFinalize) {
-      controlReadyMask := controlReadyMask.bitSet(finalIndex, false.B)
+      controlReadyMask := controlReadyMask.bitSet(heldOwner, false.B)
       when(stageBoundary) {
         assert(boundaryValid(boundaryIndex) && !boundaryArmed(boundaryIndex),
           "RT boundary entry must remain reserved until private commit completes")

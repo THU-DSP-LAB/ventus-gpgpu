@@ -23,6 +23,30 @@ class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
     assert(RtV5BundleWidths.fromCounts(17, 9, 3, 5) == RtV5BundleWidths(5, 4, 2, 3))
   }
 
+  "direct RTL profile reduces only RTcore capacities and preserves topology" in {
+    val production = RtCoreElaborationProfile.production(8, 32, 8)
+    val direct = RtCoreElaborationProfile.sim1x1(8, 32, 8)
+
+    assert(production.core.requestEntryCount == 256)
+    assert(direct.core.requestEntryCount == 32)
+    assert(direct.core.requestEntryCount >= direct.core.laneCount)
+    assert(direct.core.warpCount == production.core.warpCount)
+    assert(direct.core.laneCount == production.core.laneCount)
+    assert(direct.core.bankCount == 4)
+    assert(production.core.nodeUnitCount == 2)
+    assert(production.core.primitiveUnitCount == 2)
+    assert(production.core.instanceUnitCount == 1)
+    assert(direct.core.nodeUnitCount == 1)
+    assert(direct.core.primitiveUnitCount == 1)
+    assert(direct.core.instanceUnitCount == 1)
+    assert(Seq(
+      direct.schedulers.nodeSlots,
+      direct.schedulers.primitiveSlots,
+      direct.schedulers.instanceSlots,
+      direct.schedulers.frontierSlots
+    ).forall(_ > 0))
+  }
+
   "V5 fixed encodings remain stable" in {
     assert(Seq(
       RtRequestPhase.FreeValue,
@@ -64,13 +88,21 @@ class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
     assert((new RtTraverseWriteback(coreParams)).getWidth == 1099)
     assert((new RtReleaseCompletion(coreParams)).getWidth == 35)
     assert((new RtRequestCommitState(coreParams.widths)).getWidth == 63)
-    assert((new RtResultRouteContext(coreParams)).getWidth == 132)
-    assert((new RtNodeUnitResult(coreParams)).getWidth == 958)
-    assert((new RtPrimitiveUnitResult(coreParams)).getWidth == 682)
-    assert((new RtInstanceUnitResult(coreParams)).getWidth == 834)
-    assert((new RtOperandFaultResult(coreParams)).getWidth == 250)
-    assert((new RtBoundaryProjection).getWidth == 577)
-    assert((new RtTransitionOffer(coreParams)).getWidth == 1829)
+    assert((new RtResultRouteContext).getWidth == 28)
+    assert((new RtNodeRouteContext).getWidth == 93)
+    assert((new RtPrimitiveRouteContext).getWidth == 60)
+    assert((new RtInstanceRouteContext).getWidth == 69)
+    assert((new RtOperationContext).getWidth == 28)
+    assert((new RtNodeOperand(coreParams)).getWidth == 2194)
+    assert((new RtPrimitiveOperand(coreParams)).getWidth == 2082)
+    assert((new RtInstanceOperand(coreParams)).getWidth == 3002)
+    assert((new RtFrontierOperand(coreParams)).getWidth == 98)
+    assert((new RtNodeUnitResult(coreParams)).getWidth == 919)
+    assert((new RtPrimitiveUnitResult(coreParams)).getWidth == 610)
+    assert((new RtInstanceUnitResult(coreParams)).getWidth == 771)
+    assert((new RtOperandFaultResult(coreParams)).getWidth == 146)
+    assert((new RtBoundaryProjection).getWidth == 545)
+    assert((new RtTransitionOffer(coreParams)).getWidth == 1797)
     assert((new RtCommitDataEntry(coreParams)).getWidth == 1196)
     assert((new RtBoundaryDataEntry(coreParams)).getWidth == 910)
   }

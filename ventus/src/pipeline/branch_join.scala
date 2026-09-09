@@ -71,6 +71,11 @@ class branch_join(val depth_stack: Int) extends Module{
     val pc_reconv = Flipped(Decoupled(UInt(xLen.W)))
     val input_wid = Input(UInt(depth_warp.W))
     val out_mask = Output(UInt(num_thread.W))
+    // The scalar/CSR and vector issue paths can query different warps in the
+    // same cycle.  Keep their mask lookups independent rather than muxing the
+    // existing vector query and corrupting a dual-issued instruction.
+    val scalar_input_wid = Input(UInt(depth_warp.W))
+    val scalar_out_mask = Output(UInt(num_thread.W))
     val complete = Valid(UInt(depth_warp.W))
     val fetch_ctl = Decoupled(new BranchCtrl())
     val CurSig = Output(UInt(sig_length.W))
@@ -266,6 +271,7 @@ class branch_join(val depth_stack: Int) extends Module{
     thread_masks(io.initMask.bits.warp_id) := io.initMask.bits.thread_mask
   }
   io.out_mask := thread_masks(io.input_wid)
+  io.scalar_out_mask := thread_masks(io.scalar_input_wid)
   // prefetch invalidate
   io.CurSig := 0.U
   io.PrevSig := 0.U
@@ -275,4 +281,3 @@ class branch_join(val depth_stack: Int) extends Module{
     assert(bjstack(io.initMask.bits.warp_id).empty, "SIMTstack should be empty when initMask is valid")
   }
 }
-

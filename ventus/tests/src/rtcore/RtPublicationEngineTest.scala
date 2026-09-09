@@ -18,10 +18,8 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
   private def initialize(dut: RtPublicationEngine): Unit = {
     dut.io.privatePublication.valid.poke(false.B)
     dut.io.boundaryPublication.valid.poke(false.B)
-    dut.io.privateRequest.ready.poke(true.B)
-    dut.io.globalRequest.ready.poke(false.B)
-    dut.io.privateResponse.valid.poke(false.B)
-    dut.io.globalResponse.valid.poke(false.B)
+    dut.io.memoryRequest.ready.poke(true.B)
+    dut.io.memoryResponse.valid.poke(false.B)
     dut.io.privateAck.ready.poke(true.B)
     dut.io.boundaryAck.ready.poke(false.B)
     dut.io.protocolFault.ready.poke(true.B)
@@ -30,6 +28,7 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
   "a boundary wide entry transfers to the queue before its three sector ACKs" in {
     test(new RtPublicationEngine(params, destinationIndexBits = 3)) { dut =>
       initialize(dut)
+      dut.io.memoryRequest.ready.poke(false.B)
       val sectors = Seq("11", "22", "33").map { byte =>
         BigInt(List.fill(32)(byte).mkString, 16)
       }
@@ -52,29 +51,31 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       val fragments = Seq(8, 1, 2)
       for (sector <- 0 until 3) {
         var cycles = 0
-        while (!dut.io.globalRequest.valid.peek().litToBoolean && cycles < 10) {
+        while (!dut.io.memoryRequest.valid.peek().litToBoolean && cycles < 10) {
           dut.clock.step()
           cycles += 1
         }
-        dut.io.globalRequest.valid.expect(true.B)
-        dut.io.globalRequest.bits.blockAddress.expect(blocks(sector).U)
-        dut.io.globalRequest.bits.fragmentValid.expect(fragments(sector).U)
-        dut.io.globalRequest.bits.destinationIndex.expect(sector.U)
-        dut.io.globalRequest.bits.ownerRequestIndex.expect(5.U)
-        dut.io.globalRequest.ready.poke(true.B)
+        dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(1.U)
+        dut.io.memoryRequest.bits.blockAddress.expect(blocks(sector).U)
+        dut.io.memoryRequest.bits.fragmentValid.expect(fragments(sector).U)
+        dut.io.memoryRequest.bits.destinationIndex.expect(sector.U)
+        dut.io.memoryRequest.bits.ownerRequestIndex.expect(5.U)
+        dut.io.memoryRequest.ready.poke(true.B)
         dut.clock.step()
-        dut.io.globalRequest.ready.poke(false.B)
+        dut.io.memoryRequest.ready.poke(false.B)
 
-        dut.io.globalResponse.bits.accessFault.poke(false.B)
-        dut.io.globalResponse.bits.isWriteAck.poke(true.B)
-        dut.io.globalResponse.bits.fragmentValid.poke(fragments(sector).U)
-        dut.io.globalResponse.bits.destinationKind.poke(RtMemDestinationKind.Boundary)
-        dut.io.globalResponse.bits.ownerRequestIndex.poke(5.U)
-        dut.io.globalResponse.bits.destinationIndex.poke(sector.U)
-        dut.io.globalResponse.valid.poke(true.B)
-        dut.io.globalResponse.ready.expect(true.B)
+        dut.io.memoryResponse.bits.accessFault.poke(false.B)
+        dut.io.memoryResponse.bits.isWriteAck.poke(true.B)
+        dut.io.memoryResponse.bits.fragmentValid.poke(fragments(sector).U)
+        dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.Boundary)
+        dut.io.memoryResponse.bits.ownerRequestIndex.poke(5.U)
+        dut.io.memoryResponse.bits.destinationIndex.poke(sector.U)
+        dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.Scene)
+      dut.io.memoryResponse.valid.poke(true.B)
+        dut.io.memoryResponse.ready.expect(true.B)
         dut.clock.step()
-        dut.io.globalResponse.valid.poke(false.B)
+        dut.io.memoryResponse.valid.poke(false.B)
         dut.io.boundaryAck.valid.expect(true.B)
         dut.io.boundaryAck.bits.ownerRequestIndex.expect(5.U)
         dut.io.boundaryAck.bits.sectorMask.expect((1 << sector).U)
@@ -86,11 +87,10 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
-  "private and boundary queues are independent" in {
+  "private and boundary inputs enqueue independently and share one fair request stream" in {
     test(new RtPublicationEngine(params, destinationIndexBits = 3)) { dut =>
       initialize(dut)
-      dut.io.privateRequest.ready.poke(false.B)
-      dut.io.globalRequest.ready.poke(true.B)
+      dut.io.memoryRequest.ready.poke(false.B)
       dut.io.privatePublication.bits.ownerRequestIndex.poke(1.U)
       dut.io.privatePublication.bits.privateSlotAddress.poke("h1000".U)
       dut.io.privatePublication.bits.privateDelta.fragmentValid.poke(1.U)
@@ -105,8 +105,15 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.privatePublication.valid.poke(false.B)
       dut.io.boundaryPublication.valid.poke(false.B)
       dut.clock.step()
-      dut.io.privateRequest.valid.expect(true.B)
-      dut.io.globalRequest.valid.expect(true.B)
+      val seen = scala.collection.mutable.Set.empty[BigInt]
+      dut.io.memoryRequest.ready.poke(true.B)
+      for (_ <- 0 until 4) {
+        if (dut.io.memoryRequest.valid.peek().litToBoolean) {
+          seen += dut.io.memoryRequest.bits.ownerRequestIndex.peek().litValue
+        }
+        dut.clock.step()
+      }
+      assert(seen == Set(BigInt(1), BigInt(2)))
     }
   }
 
@@ -126,28 +133,30 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.privatePublication.valid.poke(false.B)
 
       var cycles = 0
-      while (!dut.io.privateRequest.valid.peek().litToBoolean && cycles < 8) {
+      while (!dut.io.memoryRequest.valid.peek().litToBoolean && cycles < 8) {
         dut.clock.step()
         cycles += 1
       }
-      dut.io.privateRequest.valid.expect(true.B)
-      dut.io.privateRequest.bits.blockAddress.expect("h1180".U)
-      dut.io.privateRequest.bits.isWrite.expect(true.B)
-      dut.io.privateRequest.bits.fragmentValid.expect("b0101".U)
-      dut.io.privateRequest.bits.destinationKind.expect(RtMemDestinationKind.PrivateCommit)
-      dut.io.privateRequest.bits.ownerRequestIndex.expect(3.U)
+      dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(0.U)
+      dut.io.memoryRequest.bits.blockAddress.expect("h1180".U)
+      dut.io.memoryRequest.bits.isWrite.expect(true.B)
+      dut.io.memoryRequest.bits.fragmentValid.expect("b0101".U)
+      dut.io.memoryRequest.bits.destinationKind.expect(RtMemDestinationKind.PrivateCommit)
+      dut.io.memoryRequest.bits.ownerRequestIndex.expect(3.U)
       dut.clock.step()
 
-      dut.io.privateResponse.bits.accessFault.poke(false.B)
-      dut.io.privateResponse.bits.isWriteAck.poke(true.B)
-      dut.io.privateResponse.bits.fragmentValid.poke("b0101".U)
-      dut.io.privateResponse.bits.destinationKind.poke(RtMemDestinationKind.PrivateCommit)
-      dut.io.privateResponse.bits.ownerRequestIndex.poke(3.U)
-      dut.io.privateResponse.bits.destinationIndex.poke(0.U)
-      dut.io.privateResponse.valid.poke(true.B)
-      dut.io.privateResponse.ready.expect(true.B)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(true.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke("b0101".U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.PrivateCommit)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(3.U)
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+      dut.io.memoryResponse.valid.poke(true.B)
+      dut.io.memoryResponse.ready.expect(true.B)
       dut.clock.step()
-      dut.io.privateResponse.valid.poke(false.B)
+      dut.io.memoryResponse.valid.poke(false.B)
 
       dut.io.privateAck.valid.expect(true.B)
       dut.io.privateAck.bits.ownerRequestIndex.expect(3.U)
@@ -170,23 +179,25 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.privatePublication.valid.poke(false.B)
 
       var cycles = 0
-      while (!dut.io.privateRequest.valid.peek().litToBoolean && cycles < 8) {
+      while (!dut.io.memoryRequest.valid.peek().litToBoolean && cycles < 8) {
         dut.clock.step()
         cycles += 1
       }
-      dut.io.privateRequest.valid.expect(true.B)
+      dut.io.memoryRequest.valid.expect(true.B)
+      dut.io.memoryRequest.bits.accessKind.expect(0.U)
       dut.clock.step()
 
-      dut.io.privateResponse.bits.accessFault.poke(false.B)
-      dut.io.privateResponse.bits.isWriteAck.poke(true.B)
-      dut.io.privateResponse.bits.fragmentValid.poke("b0010".U)
-      dut.io.privateResponse.bits.destinationKind.poke(RtMemDestinationKind.PrivateCommit)
-      dut.io.privateResponse.bits.ownerRequestIndex.poke(5.U) // wrong owner
-      dut.io.privateResponse.bits.destinationIndex.poke(0.U)
-      dut.io.privateResponse.valid.poke(true.B)
-      dut.io.privateResponse.ready.expect(true.B)
+      dut.io.memoryResponse.bits.accessFault.poke(false.B)
+      dut.io.memoryResponse.bits.isWriteAck.poke(true.B)
+      dut.io.memoryResponse.bits.fragmentValid.poke("b0010".U)
+      dut.io.memoryResponse.bits.destinationKind.poke(RtMemDestinationKind.PrivateCommit)
+      dut.io.memoryResponse.bits.ownerRequestIndex.poke(5.U) // wrong owner
+      dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+      dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+      dut.io.memoryResponse.valid.poke(true.B)
+      dut.io.memoryResponse.ready.expect(true.B)
       dut.clock.step()
-      dut.io.privateResponse.valid.poke(false.B)
+      dut.io.memoryResponse.valid.poke(false.B)
 
       dut.io.privateAck.valid.expect(false.B)
       dut.io.protocolFault.valid.expect(true.B)

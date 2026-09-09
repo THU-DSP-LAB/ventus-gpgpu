@@ -12,7 +12,7 @@ import rtcore._
 class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
   private def initialize(dut: RtBoundaryFormatter): Unit = {
     dut.io.projection.kind.poke(RtBoundaryProjectionKind.None)
-    dut.io.projection.pdsBaseAddress.poke(0.U)
+    dut.io.pdsBaseAddress.poke(0.U)
     dut.io.projection.primitive.hitTBits.poke(0.U)
     dut.io.projection.primitive.baryUBits.poke(0.U)
     dut.io.projection.primitive.baryVBits.poke(0.U)
@@ -59,7 +59,7 @@ class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
       initialize(dut)
       pokePrimitive(dut)
       dut.io.projection.kind.poke(RtBoundaryProjectionKind.TriangleCandidate)
-      dut.io.projection.pdsBaseAddress.poke("h3000".U)
+      dut.io.pdsBaseAddress.poke("h3000".U)
 
       dut.io.facts.pdsAddress.expect("h3060".U)
       dut.io.facts.pdsSectorValid.expect("b000111".U)
@@ -71,7 +71,7 @@ class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
       assert(word(data, 0x0c) == 188)
       assert(dword(data, 0x10) == BigInt("80000080", 16))
       val metadata = BigInt(1) | (BigInt(0xfe) << 2) |
-        (BigInt(8) << 10) | (BigInt(1) << 16)
+        (BigInt(8) << 10) | (BigInt(1) << 16) | (BigInt(1) << 24)
       assert(word(data, 0x18) == metadata)
       assert(dword(data, 0x20) == BigInt("81000050", 16))
       assert(word(data, 0x28) == 55)
@@ -88,7 +88,7 @@ class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
       initialize(dut)
       pokePrimitive(dut)
       dut.io.projection.kind.poke(RtBoundaryProjectionKind.CommittedTriangle)
-      dut.io.projection.pdsBaseAddress.poke("h3000".U)
+      dut.io.pdsBaseAddress.poke("h3000".U)
 
       dut.io.facts.pdsAddress.expect("h30c0".U)
       dut.io.facts.pdsSectorValid.expect("b000111".U)
@@ -104,7 +104,7 @@ class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
       initialize(dut)
       pokePrimitive(dut)
       dut.io.projection.kind.poke(RtBoundaryProjectionKind.ProceduralCandidate)
-      dut.io.projection.pdsBaseAddress.poke("h5000".U)
+      dut.io.pdsBaseAddress.poke("h5000".U)
       dut.io.projection.primitive.policyFlags.poke(1.U)
 
       dut.io.facts.pdsAddress.expect("h5060".U)
@@ -124,7 +124,7 @@ class RtBoundaryFormatterTest extends AnyFreeSpec with ChiselScalatestTester {
     test(new RtBoundaryFormatter) { dut =>
       initialize(dut)
       dut.io.projection.kind.poke(RtBoundaryProjectionKind.Fault)
-      dut.io.projection.pdsBaseAddress.poke("h7000".U)
+      dut.io.pdsBaseAddress.poke("h7000".U)
       dut.io.projection.faultProducerKind.poke(RtProducerKind.Primitive)
       dut.io.projection.faultResultKind.poke(RtResultKind.FaultValue.U)
       dut.io.projection.faultClass.poke(4.U) // MEMORY_ACCESS traversal cause

@@ -16,6 +16,7 @@ class RtOperationSlotTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.reserve.valid.poke(false.B)
     dut.io.reserve.bits.ownerRequestIndex.poke(0.U)
     dut.io.reserve.bits.privateRequiredMask.poke(0.U)
+    dut.io.reserve.bits.privateIssuedMask.poke(0.U)
     dut.io.reserve.bits.globalRequiredMask.poke(0.U)
     dut.io.progress.valid.poke(false.B)
     dut.io.progress.bits.privateIssuedMask.poke(0.U)
@@ -69,6 +70,41 @@ class RtOperationSlotTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.progress.bits.globalIssuedMask.poke(0.U)
     dut.io.progress.bits.globalReceivedMask.poke(0.U)
     dut.io.progress.bits.accessFault.poke(false.B)
+  }
+
+  "last response is registered before promotion even when its consumer is ready" in {
+    test(new RtOperationSlotControl(widths)) { dut =>
+      initialize(dut)
+      dut.io.reserve.bits.privateIssuedMask.poke(1.U)
+      reserve(dut, owner = 6, privateRequired = 1, globalRequired = 0)
+      dut.io.promote.ready.poke(true.B)
+      dut.io.progress.valid.poke(true.B)
+      dut.io.progress.bits.privateReceivedMask.poke(1.U)
+      dut.io.progress.ready.expect(true.B)
+      dut.io.promote.valid.expect(false.B)
+      dut.clock.step()
+      dut.io.progress.valid.poke(false.B)
+      dut.io.status.state.expect(RtOperationSlotState.ReservedCollecting)
+      dut.io.promote.valid.expect(true.B)
+      dut.io.promote.bits.ownerRequestIndex.expect(6.U)
+      dut.clock.step()
+      dut.io.status.state.expect(RtOperationSlotState.ReadyForUnit)
+    }
+  }
+
+  "reservation can install the initial read without a later issued progress event" in {
+    test(new RtOperationSlotControl(widths)) { dut =>
+      initialize(dut)
+      dut.io.reserve.bits.privateIssuedMask.poke(3.U)
+      reserve(dut, owner = 5, privateRequired = 3, globalRequired = 0)
+      dut.io.status.privateIssuedMask.expect(3.U)
+      dut.io.status.privateReceivedMask.expect(0.U)
+      dut.io.privateIssuePendingMask.expect(0.U)
+      dut.io.promote.valid.expect(false.B)
+      progress(dut, privateReceived = 3)
+      dut.io.promote.valid.expect(true.B)
+      dut.io.promote.bits.ownerRequestIndex.expect(5.U)
+    }
   }
 
   "a slot becomes unit-ready only after every required operand returns" in {

@@ -74,6 +74,11 @@ object parameters { //notice log2Ceil(4) returns 2.that is ,n is the total num, 
   def lsu_num_entry_each_warp = 4 //blocking for each warp
 
   def lsu_nMshrEntry = num_warp // less than num_warp
+  // ADR-0019: opaque core requester tag, independent of cache MSHR/source IDs.
+  def rt_outstanding_entries: Int = 32
+  def memory_requester_local_id_bits: Int = math.max(1,
+    math.max(log2Ceil(lsu_nMshrEntry), log2Ceil(rt_outstanding_entries)))
+  def memory_requester_tag_bits: Int = 1 + memory_requester_local_id_bits
 
   def dcache_NSets: Int = 32
 

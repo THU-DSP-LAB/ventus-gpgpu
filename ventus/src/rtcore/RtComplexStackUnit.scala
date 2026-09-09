@@ -19,10 +19,9 @@ private object RtComplexStackSource {
   * route engine after a producer-specific ingress handshake. */
 private class RtComplexStackWork(params: RtCoreParams) extends Bundle {
   val source = UInt(RtComplexStackSource.width.W)
-  val pdsAddress = UInt(32.W)
-  val node = new RtNodeUnitResult(params)
-  val instance = new RtInstanceUnitResult(params)
-  val frontier = new RtComputeOperand(params)
+  val payload = UInt(Seq(new RtNodeUnitResult(params).getWidth,
+    new RtInstanceUnitResult(params).getWidth,
+    new RtFrontierOperand(params).getWidth).max.W)
 }
 
 /** Shared bounded multi-cycle engine for multi-child merge, cross-AS state and
@@ -34,43 +33,28 @@ class RtComplexStackUnit(
   require(ingressDepth > 0)
   val io = IO(new Bundle {
     val nodeResult = Flipped(Decoupled(new RtNodeUnitResult(params)))
-    val nodePdsAddress = Input(UInt(32.W))
     val instanceResult = Flipped(Decoupled(new RtInstanceUnitResult(params)))
-    val instancePdsAddress = Input(UInt(32.W))
-    val frontierOperation = Flipped(Decoupled(new RtComputeOperand(params)))
-    val frontierPdsAddress = Input(UInt(32.W))
+    val frontierOperation = Flipped(Decoupled(new RtFrontierOperand(params)))
     val offer = Decoupled(new RtTransitionOffer(params))
   })
 
-  private val sourceQueues = Seq.fill(3)(Module(
-    new Queue(new RtComplexStackWork(params), 1)))
-  sourceQueues.foreach { queue =>
-    queue.io.enq.valid := false.B
-    queue.io.enq.bits := 0.U.asTypeOf(queue.io.enq.bits)
-  }
-
-  sourceQueues(0).io.enq.valid := io.nodeResult.valid
-  sourceQueues(0).io.enq.bits.source := RtComplexStackSource.Node
-  sourceQueues(0).io.enq.bits.pdsAddress := io.nodePdsAddress
-  sourceQueues(0).io.enq.bits.node := io.nodeResult.bits
-  io.nodeResult.ready := sourceQueues(0).io.enq.ready
-
-  sourceQueues(1).io.enq.valid := io.instanceResult.valid
-  sourceQueues(1).io.enq.bits.source := RtComplexStackSource.Instance
-  sourceQueues(1).io.enq.bits.pdsAddress := io.instancePdsAddress
-  sourceQueues(1).io.enq.bits.instance := io.instanceResult.bits
-  io.instanceResult.ready := sourceQueues(1).io.enq.ready
-
-  sourceQueues(2).io.enq.valid := io.frontierOperation.valid
-  sourceQueues(2).io.enq.bits.source := RtComplexStackSource.Frontier
-  sourceQueues(2).io.enq.bits.pdsAddress := io.frontierPdsAddress
-  sourceQueues(2).io.enq.bits.frontier := io.frontierOperation.bits
-  io.frontierOperation.ready := sourceQueues(2).io.enq.ready
+  // Source-local queues retain only their own typed result. The shared queue
+  // overlays mutually exclusive payloads; it does not concatenate all sources.
+  private val nodeQueue = Module(new Queue(new RtNodeUnitResult(params), 1))
+  private val instanceQueue = Module(new Queue(new RtInstanceUnitResult(params), 1))
+  private val frontierQueue = Module(new Queue(new RtFrontierOperand(params), 1))
+  nodeQueue.io.enq <> io.nodeResult
+  instanceQueue.io.enq <> io.instanceResult
+  frontierQueue.io.enq <> io.frontierOperation
 
   private val ingress = Module(new RtResettableRRArbiter(
     new RtComplexStackWork(params), 3))
-  for (source <- 0 until 3) {
-    ingress.io.in(source) <> sourceQueues(source).io.deq
+  for ((source, index) <- Seq(nodeQueue.io.deq, instanceQueue.io.deq,
+    frontierQueue.io.deq).zipWithIndex) {
+    ingress.io.in(index).valid := source.valid
+    ingress.io.in(index).bits.source := index.U
+    ingress.io.in(index).bits.payload := source.bits.asUInt
+    source.ready := ingress.io.in(index).ready
   }
 
   private val queue = Module(new Queue(new RtComplexStackWork(params), ingressDepth))
@@ -114,7 +98,6 @@ class RtComplexStackUnit(
 
   private def driveFault(
     offer: RtTransitionOffer,
-    pdsAddress: UInt,
     originalProducer: UInt,
     originalKind: UInt,
     faultFacts: UInt
@@ -127,7 +110,6 @@ class RtComplexStackUnit(
     offer.compactResult := RtCompactResult(RtCompactResult.FaultReason)
     offer.faultClass := faultFacts(103, 96)
     offer.boundaryProjection.kind := RtBoundaryProjectionKind.Fault
-    offer.boundaryProjection.pdsBaseAddress := pdsAddress
     offer.boundaryProjection.faultProducerKind := originalProducer
     offer.boundaryProjection.faultResultKind := originalKind
     offer.boundaryProjection.faultClass := faultFacts(103, 96)
@@ -142,10 +124,9 @@ class RtComplexStackUnit(
   offer.header.transitionKind := RtTransitionKind.NextTarget
   offer.header.readyTargetNext := RtTarget.FrontierControl
   offer.header.privateUpdateKind := RtPrivateUpdateKind.None
-  offer.boundaryProjection.pdsBaseAddress := work.pdsAddress
 
   when(work.source === RtComplexStackSource.Node) {
-    val result = work.node
+    val result = work.payload.asTypeOf(new RtNodeUnitResult(params))
     val context = result.context
     val node = result.payload
     val oldStack = RtStackControl.unpack(context.postPopStackControl)
@@ -304,7 +285,7 @@ class RtComplexStackUnit(
       assert(node.childValidMask === ((1.U(5.W) << node.childCount) - 1.U)(3, 0))
     }
   }.elsewhen(work.source === RtComplexStackSource.Instance) {
-    val result = work.instance
+    val result = work.payload.asTypeOf(new RtInstanceUnitResult(params))
     val context = result.context
     val oldStack = RtStackControl.unpack(context.postPopStackControl)
     val enter = result.payload.asTypeOf(new RtInstanceEnterPayload)
@@ -316,7 +297,7 @@ class RtComplexStackUnit(
       val classes = Wire(Vec(6, UInt(RtTarget.width.W)))
       entries.foreach(_ := 0.U)
       classes.foreach(_ := RtTarget.Node)
-      val triggeringInstance = context.selectedFrontierEntry
+      val triggeringInstance = context.triggeringInstanceRef
       entries(5) := enter.blasRootEntry
       entries(4) := RtFrontierEntry.crossAsReturn(triggeringInstance(31, 0))
       classes(5) := targetFromRef(enter.blasRootEntry(31, 0))
@@ -334,7 +315,7 @@ class RtComplexStackUnit(
       offer.privateDelta.byteMask := (((BigInt(1) << 48) - 1) |
         (((BigInt(1) << 68) - 1) << 60)).U(128.W)
       val enterHot = Cat(0.U(15.W), enter.parallelAxisMask, enter.instanceFlags,
-        1.B, context.hotControlSnapshot(8), context.hotControlSnapshot(7, 0))
+        1.B, context.committedHit, context.cullMask)
       offer.privateDelta.data := Cat(0.U(640.W), entries.asUInt) |
         (enter.objectOrigin.asUInt.pad(1024) << (0x40 * 8)) |
         (enter.objectInverse.asUInt.pad(1024) << (0x4c * 8)) |
@@ -361,7 +342,7 @@ class RtComplexStackUnit(
       next.tlasLost := hasParent
       offer.header.resultKind := Mux(hasParent,
         RtStackResultKind.InstanceReturnNextValue.U,
-        Mux(context.hotControlSnapshot(8),
+        Mux(context.committedHit,
           RtStackResultKind.TerminalHitValue.U,
           RtStackResultKind.TerminalMissValue.U))
       writeFrontier(offer, entries, next, classes,
@@ -370,7 +351,7 @@ class RtComplexStackUnit(
       offer.privateDelta.byteMask := (((BigInt(1) << 48) - 1) |
         (((BigInt(1) << 68) - 1) << 60)).U(128.W)
       val returnHot = Cat(0.U(15.W), returned.parallelAxisMask, 0.U(5.W),
-        context.hotControlSnapshot(8), context.hotControlSnapshot(7, 0))
+        context.committedHit, context.cullMask)
       offer.privateDelta.data := Cat(0.U(640.W), entries.asUInt) |
         (returned.worldOrigin.asUInt.pad(1024) << (0x40 * 8)) |
         (returned.worldInverse.asUInt.pad(1024) << (0x4c * 8)) |
@@ -381,17 +362,17 @@ class RtComplexStackUnit(
         offer.header.transitionKind := RtTransitionKind.Terminal
         offer.header.privateUpdateKind := RtPrivateUpdateKind.None
         offer.privateDelta := 0.U.asTypeOf(offer.privateDelta)
-        offer.compactResult := Mux(context.hotControlSnapshot(8),
+        offer.compactResult := Mux(context.committedHit,
           RtCompactResult(RtCompactResult.ClosestHitReadyReason),
           RtCompactResult(RtCompactResult.MissReason))
       }
     }.otherwise {
-      driveFault(offer, work.pdsAddress, result.header.producerKind,
+      driveFault(offer, result.header.producerKind,
         result.header.resultKind, Cat("h09".U(8.W), 0.U(96.W)))
     }
   }.otherwise {
-    val operation = work.frontier
-    val stack = RtStackControl.unpack(operation.control.stackControl)
+    val operation = work.payload.asTypeOf(new RtFrontierOperand(params))
+    val stack = RtStackControl.unpack(operation.stackControl)
     val selected = operation.selectedFrontierEntry
     val selectedKind = RtFrontierEntry.kind(selected)
     val directTarget = targetFromRef(selected(31, 0))
@@ -416,7 +397,7 @@ class RtComplexStackUnit(
     val returnMalformed = selectedKind === RtFrontierEntryKind.CrossAsReturn &&
       (!stack.crossAs || stack.stackCount =/= 1.U ||
         RtFrontierEntry.domain(selected) || selected(2, 0) =/= 3.U ||
-        selected(6, 3).orR || RtFrontierEntry.childAnchor(selected).orR ||
+        RtFrontierEntry.childAnchor(selected).orR ||
         RtFrontierEntry.anchorValid(selected) || RtFrontierEntry.inclusive(selected))
     val selectedMalformed = stack.stackCount =/= 0.U &&
       (RtFrontierEntry.reservedMalformed(selected) || directMalformed ||
@@ -429,21 +410,21 @@ class RtComplexStackUnit(
       stack.currentEntryValid || returnBeforeBlasRecovery
 
     offer.header.requestControlIndex := operation.requestControlIndex
-    offer.header.stackControlNext := operation.control.stackControl
+    offer.header.stackControlNext := operation.stackControl
     offer.header.readyTargetNext := selectedTarget
     when(stack.stackCount === 0.U) {
       offer.header.transitionKind := RtTransitionKind.Terminal
       offer.header.resultKind := Mux(
-        RtPrivateLayout.word(operation.privateData, 0x3c)(8),
+        operation.committedHit,
         RtStackResultKind.TerminalHitValue.U,
         RtStackResultKind.TerminalMissValue.U)
       offer.compactResult := Mux(
-        RtPrivateLayout.word(operation.privateData, 0x3c)(8),
+        operation.committedHit,
         RtCompactResult(RtCompactResult.ClosestHitReadyReason),
         RtCompactResult(RtCompactResult.MissReason))
     }
     when(fault) {
-      driveFault(offer, work.pdsAddress, RtProducerKind.Stack,
+      driveFault(offer, RtProducerKind.Stack,
         RtResultKind.FaultValue.U,
         Cat(Mux(operation.accessFault, operation.faultClass, "h09".U(8.W)),
           0.U(96.W)))

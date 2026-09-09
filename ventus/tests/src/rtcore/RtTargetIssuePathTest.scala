@@ -13,7 +13,8 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
   private val widths = RtV5BundleWidths.fromCounts(8, 8, 2, 2)
 
   private def initialize(dut: RtTargetIssuePath, slotCount: Int): Unit = {
-    dut.io.readyMask.poke(0.U)
+    for (bank <- 0 until dut.io.bankReadyMask.length)
+      dut.io.bankReadyMask(bank).poke(0.U)
     dut.io.requestControl.hardwareWarpId.poke(0.U)
     dut.io.requestControl.laneId.poke(0.U)
     dut.io.requestControl.privateSlotAddress.poke(0.U)
@@ -43,6 +44,7 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
   "ordinary target issue atomically pops frontier and reserves a slot" in {
     val params = RtTargetIssuePathParams(
       entryCount = 8,
+      bankCount = 4,
       slotCount = 2,
       target = RtTarget.NodeValue,
       popFrontierOnIssue = true,
@@ -52,7 +54,7 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
     )
     test(new RtTargetIssuePath(params)) { dut =>
       initialize(dut, params.slotCount)
-      dut.io.readyMask.poke("b00000100".U)
+      dut.io.bankReadyMask(2).poke("b01".U)
       dut.io.requestControl.hardwareWarpId.poke(1.U)
       dut.io.requestControl.laneId.poke(2.U)
       dut.io.requestControl.privateSlotAddress.poke("h2000".U)
@@ -60,7 +62,16 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.requestControl.target.poke(RtTarget.Node)
       dut.io.requestControl.stackControl.poke((2 | (4 << 3)).U)
 
+      // S0 must not expose the live RR selection to the Control read mux.
+      dut.io.requestReadIndex.expect(0.U)
+      dut.io.stateWrite.valid.expect(false.B)
+      dut.clock.step()
       dut.io.requestReadIndex.expect(2.U)
+      // A new bank may become eligible, but the captured owner stays fixed.
+      dut.io.bankReadyMask(0).poke("b01".U)
+      dut.io.requestReadIndex.expect(2.U)
+      dut.io.stateWrite.valid.expect(false.B)
+      dut.clock.step()
       dut.io.stateWrite.valid.expect(true.B)
       dut.io.stateWrite.bits.requestControlIndex.expect(2.U)
       dut.io.stateWrite.bits.control.phase.expect(RtRequestPhase.OperandWait)
@@ -70,15 +81,18 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
 
       dut.clock.step()
       dut.io.slotFreeMask.expect("b11".U)
-      dut.io.readyMask.poke("b00000101".U)
+      dut.io.bankReadyMask(0).poke("b01".U)
       dut.io.requestReadIndex.expect(2.U)
 
       dut.io.stateWrite.ready.poke(true.B)
       dut.clock.step()
-      dut.io.readyMask.poke(0.U)
+      for (bank <- 0 until params.bankCount)
+        dut.io.bankReadyMask(bank).poke(0.U)
       dut.io.slotStatus(0).state.expect(RtOperationSlotState.ReservedCollecting)
       dut.io.slotStatus(0).ownerRequestIndex.expect(2.U)
       dut.io.slotStatus(0).privateRequiredMask.expect("b0111".U)
+      dut.io.slotStatus(0).privateIssuedMask.expect("b0111".U)
+      dut.io.slotStatus(0).privateReceivedMask.expect(0.U)
       dut.io.slotStatus(0).globalRequiredMask.expect("b1111".U)
     }
   }
@@ -86,6 +100,7 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
   "frontier-control issue preserves stack state" in {
     val params = RtTargetIssuePathParams(
       entryCount = 8,
+      bankCount = 4,
       slotCount = 1,
       target = RtTarget.FrontierControlValue,
       popFrontierOnIssue = false,
@@ -96,19 +111,25 @@ class RtTargetIssuePathTest extends AnyFreeSpec with ChiselScalatestTester {
     test(new RtTargetIssuePath(params)) { dut =>
       initialize(dut, params.slotCount)
       val stackControl = 3 | (5 << 3) | (1 << 7)
-      dut.io.readyMask.poke("b00100000".U)
+      dut.io.bankReadyMask(1).poke("b10".U)
       dut.io.requestControl.phase.poke(RtRequestPhase.Ready)
       dut.io.requestControl.target.poke(RtTarget.FrontierControl)
       dut.io.requestControl.stackControl.poke(stackControl.U)
 
+      dut.io.requestReadIndex.expect(0.U)
+      dut.io.stateWrite.valid.expect(false.B)
+      dut.clock.step()
       dut.io.requestReadIndex.expect(5.U)
+      dut.clock.step()
       dut.io.stateWrite.valid.expect(true.B)
       dut.io.stateWrite.bits.control.phase.expect(RtRequestPhase.OperandWait)
       dut.io.stateWrite.bits.control.stackControl.expect(stackControl.U)
       dut.io.stateWrite.ready.poke(true.B)
       dut.clock.step()
-      dut.io.readyMask.poke(0.U)
+      for (bank <- 0 until params.bankCount)
+        dut.io.bankReadyMask(bank).poke(0.U)
       dut.io.slotStatus(0).privateRequiredMask.expect("b0011".U)
+      dut.io.slotStatus(0).privateIssuedMask.expect("b0011".U)
       dut.io.slotStatus(0).globalRequiredMask.expect(0.U)
     }
   }
