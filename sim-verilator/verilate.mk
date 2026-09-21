@@ -59,6 +59,7 @@ VLIB_GEN_DIR = build/generated/rtl
 VLIB_PARAMS_JSON = $(VLIB_GEN_DIR)/parameters.json
 VLIB_RTL_PARAMS_CPP = $(VLIB_GEN_DIR)/rtl_parameters.cpp
 VLIB_PMU_SNAPSHOT_INC = $(VLIB_GEN_DIR)/pmu_snapshot_copy.inc
+VLIB_RT_PMU_SAMPLE_INC = $(VLIB_GEN_DIR)/rt_pmu_sample.inc
 VLIB_DIR_BUILDOBJ_DEBUG = $(VLIB_DIR_BUILD)/debug
 VLIB_DIR_BUILDOBJ_RELEASE = $(VLIB_DIR_BUILD)/release
 ifeq ($(RELEASE),1)
@@ -69,10 +70,14 @@ endif
 
 VLIB_SRC_SCALA = $(shell find $(VLIB_DIR_SCALA) -name "*.scala")
 VLIB_SRC_V = $(VLIB_GEN_DIR)/dut.v
+VLIB_SRC_VLT = rt_pmu.vlt
 VLIB_SRC_CXX_EXPORT = ventus_rtlsim.cpp # API in these files will be exported to shared library
 VLIB_SRC_CXX = kernel.cpp physical_mem.cpp cta_sche_wrapper.cpp ventus_rtlsim_impl.cpp $(VLIB_RTL_PARAMS_CPP) $(VLIB_SRC_CXX_EXPORT)
+# C++ edits rebuild the generated makefile's user objects and relink the .so;
+# they do not need another RTL-to-C++ Verilator pass.
+VLIB_SRC_CXX_HEADERS = $(wildcard *.h *.hpp)
 VLIB_SRC_CXX_ABSPATH = $(abspath $(VLIB_SRC_CXX))
-VLIB_VERILATOR_INPUT = $(VLIB_SRC_V) $(VLIB_SRC_CXX_ABSPATH)
+VLIB_VERILATOR_INPUT = $(VLIB_SRC_VLT) $(VLIB_SRC_V) $(VLIB_SRC_CXX_ABSPATH)
 VLIB_VERILATOR_OUTPUT = $(VLIB_DIR_BUILDOBJ)/libVdut.a
 #VLIB_VERILATOR_OUTPUT = $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a
 
@@ -182,23 +187,30 @@ $(VLIB_PMU_SNAPSHOT_INC): $(VLIB_PARAMS_JSON) gen_pmu_snapshot_inc.py
 	mkdir -p $(dir $@)
 	python3 gen_pmu_snapshot_inc.py $< $@
 
+$(VLIB_RT_PMU_SAMPLE_INC): $(VLIB_PARAMS_JSON) $(VLIB_SRC_V) gen_rt_pmu_sample_inc.py
+	mkdir -p $(dir $@)
+	python3 gen_rt_pmu_sample_inc.py $(VLIB_PARAMS_JSON) $(VLIB_SRC_V) $@
+
 verilog: $(VLIB_SRC_V)
 
-verilate: $(VLIB_SRC_V) $(VLIB_SRC_CXX) $(VLIB_PMU_SNAPSHOT_INC)
-	@mkdir -p $(VLIB_DIR_BUILDOBJ)
-	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
+verilate: $(VLIB_VERILATOR_OUTPUT)
+	+$(MAKE) -C $(VLIB_DIR_BUILDOBJ) -f Vdut.mk libVdut
 
-$(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_CXX) $(VLIB_PMU_SNAPSHOT_INC)
+# Verilator may reuse an unchanged archive; advance its build-rule timestamp.
+$(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_VLT) verilate.mk | $(VLIB_RTL_PARAMS_CPP) $(VLIB_PMU_SNAPSHOT_INC) $(VLIB_RT_PMU_SAMPLE_INC)
 	@mkdir -p $(VLIB_DIR_BUILDOBJ)
 	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
+	@test -s $@ && touch $@
 
 $(VLIB_FST_RUNTIME_OBJ): $(VLIB_FST_RUNTIME_SRC)
+	@mkdir -p $(dir $@)
 	$(CXX) $(VLIB_CXXFLAGS) \
 	  -I$(VLIB_VERILATOR_SHARE)/include \
 	  -I$(VLIB_VERILATOR_SHARE)/include/vltstd \
 	  -c -o $@ $<
 
-$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT) $(VLIB_FST_RUNTIME_OBJ)
+$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT) $(VLIB_SRC_CXX) $(VLIB_SRC_CXX_HEADERS) $(VLIB_PMU_SNAPSHOT_INC) $(VLIB_RT_PMU_SAMPLE_INC) $(VLIB_FST_RUNTIME_OBJ)
+	+$(MAKE) -C $(VLIB_DIR_BUILDOBJ) -f Vdut.mk libVdut
 	$(CXX) $(VLIB_CXXFLAGS) $(VLIB_LDFLAGS) -shared -o $@ \
 	  $(VLIB_OBJ_EXPORT) \
 	  $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a \

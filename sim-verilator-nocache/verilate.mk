@@ -67,6 +67,9 @@ VLIB_SRC_SCALA = $(shell find $(VLIB_DIR_SCALA) -name "*.scala")
 VLIB_SRC_V = $(VLIB_GEN_DIR)/dut.v
 VLIB_SRC_CXX_EXPORT = ventus_rtlsim.cpp # API in these files will be exported to shared library
 VLIB_SRC_CXX = kernel.cpp physical_mem.cpp cta_sche_wrapper.cpp ventus_rtlsim_impl.cpp $(VLIB_RTL_PARAMS_CPP) $(VLIB_SRC_CXX_EXPORT)
+# C++ edits rebuild the generated makefile's user objects and relink the .so;
+# they do not need another RTL-to-C++ Verilator pass.
+VLIB_SRC_CXX_HEADERS = $(wildcard *.h *.hpp)
 VLIB_SRC_CXX_ABSPATH = $(abspath $(VLIB_SRC_CXX))
 VLIB_VERILATOR_INPUT = $(VLIB_SRC_V) $(VLIB_SRC_CXX_ABSPATH)
 VLIB_VERILATOR_OUTPUT = $(VLIB_DIR_BUILDOBJ)/libVdut.a
@@ -163,15 +166,17 @@ $(VLIB_RTL_PARAMS_CPP): $(VLIB_PARAMS_JSON) json2cpp.py
 
 verilog: $(VLIB_SRC_V)
 
-verilate: $(VLIB_SRC_V) $(VLIB_SRC_CXX)
+verilate: $(VLIB_VERILATOR_OUTPUT)
+	+$(MAKE) -C $(VLIB_DIR_BUILDOBJ) -f Vdut.mk libVdut
+
+# Verilator may reuse an unchanged archive; advance its build-rule timestamp.
+$(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) verilate.mk | $(VLIB_RTL_PARAMS_CPP)
 	@mkdir -p $(VLIB_DIR_BUILDOBJ)
 	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
+	@test -s $@ && touch $@
 
-$(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_CXX)
-	@mkdir -p $(VLIB_DIR_BUILDOBJ)
-	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
-
-$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT)
+$(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT) $(VLIB_SRC_CXX) $(VLIB_SRC_CXX_HEADERS)
+	+$(MAKE) -C $(VLIB_DIR_BUILDOBJ) -f Vdut.mk libVdut
 	$(CXX) $(VLIB_CXXFLAGS) $(VLIB_LDFLAGS) -shared -o $@ \
 	  $(VLIB_OBJ_EXPORT) \
 	  $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a \

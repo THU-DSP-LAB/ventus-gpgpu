@@ -19,6 +19,83 @@ sudo apt install ccache mold libspdlog-dev libfmt-dev
 ## Usage - 中文
 Jump to [English](#usage---english) version
 
+### RTcore 仿真 PMU
+
+设置 `VENTUS_RT_PMU_JSON=/绝对路径/rt-pmu.json` 后运行 with-cache Verilator，结束时写出
+每个 SM 的 RTcore 计数；未设置时仅在日志中打印简要汇总。PMU 只在 C++ 仿真器中累计，
+不向 RTL 添加寄存器，也不进入 DC 综合。`cycles` 的分母是复位结束后模拟器执行的正沿数，
+`begin_time`/`end_time` 是 Verilator 时间单位；未运行 workload 的空闲周期也在分母内。
+
+Node 的 0–4 桶按输入 scene 的四个 child ref 中有效项数分类；Primitive 数组顺序为
+Triangle、Procedural、Other。`accept`/`result` 只在实际接收时加一；Primitive 输入读取
+Verilator 父模块的握手线，输出由 Output→Idle 状态转移计数，避免读取被优化掉的子模块端口副本。
+`*_credit_wait_cycles`
+只在 Operand Fetch 有待发项且计算 Unit 均不 ready 时逐周期加一；
+`*_output_held_cycles` 是结果有效但下游未接受的周期。不同原因的周期可能重叠，不应相加为
+总停顿。`triangle_wait_all_procedural_cycles` 专门表示有 Triangle 待发且所有 Primitive
+Unit 均被 Procedural 占用。计数器饱和于 64 位最大值，JSON 中的 `overflow` 标记溢出。
+
+同一 JSON 还记录 Operand Fetch 的 request/response 按角色的握手和反压、等待 response 的
+周期、统一 Memory 入口的请求握手、Result Commit 八种 offer 来源的握手/反压、Control
+写入与完成数，以及 publication 的写请求、response、ACK 握手和等待。memory role 数组的
+顺序为 RayState、Scene、Auxiliary、ResumeS3、ResumeS6、Other；Commit 来源数组顺序由
+JSON 顶层 `commit_offer_order` 给出。`fetch_response_wait_cycles_by_role` 和
+`publication_response_wait_cycles` 是该拍开始仍有未回包请求的周期数，不是延迟总和；
+`*_outstanding_at_end`、`*_peak` 与 unmatched-response 数用于检查观测窗口和计数完整性。
+候选 slab-pool 尚未实现，因此其逐来源竞争计数暂不适用于当前 RTL。
+
+Schema 3 额外观察 RT memory 的地址局部性与延迟。`scene_read_requests`、
+`scene_unique_lines` 和 `scene_reuse_distance_histogram` 只统计 Scene 角色的 Global read；
+reuse distance 是同一 128 B cache line 两次引用之间隔了多少个 Scene 请求，并不是 LRU
+stack distance。`scene_shadow_hits/misses` 用相同请求流离线维护 1/2/4/8/16/32 KiB 的候选
+RT-only cache，配置由顶层 `scene_shadow_cache_configs` 给出。它是用于 DSE 的理想 LRU 模型，
+不表示当前 RTL 已实现专用 RT cache。
+
+`rt_l1d_*_by_role` 来自当前真实 `DataCachev2` 的 request classification；其中
+`physical_requests` 是进入共享 L1D 的 RT 请求，`classification_events` 包含 replay，
+`first_classification*` 标明每个 transaction 第一次被 cache pipeline 分类时是否已经是
+replay/uncached。read/write hit/miss 保持与原生 L1D PMU 一致，只统计非 replay、cached
+分类，因此计算命中率时应使用 hit+miss 自身作为分母，而不是直接使用 logical request 数。
+`shared_shadow_*` 则在合流后的 RT+LSU 物理请求流上运行一个与当前 L1D 容量和相联度一致的
+软件 LRU，用于估计两类流量相互驱逐的方向。两者必须分开解读：前者是 RTL 实际 hit/miss，
+后者是替换策略简化后的分析结果。`logical_to_backend_latency_*` 测量 RTcore 请求被 Memory
+Unit 接收到被后端接受的等待，`backend_response_latency_*` 测量后端接受到 response，
+`end_to_end_response_latency_*` 测量两者总和；均按 memory role 给出 count/total/min/max 和
+直方图。三个 mismatch 计数、`logical_request_queue_at_end` 与
+`backend_observer_outstanding_at_end` 应在正常结束时为零，否则不能把延迟结果视为完整样本。
+
+Schema 4 增加“只建目录、复用现有 operand slot 数据”的反事实模型，不给 RTL 增加独立
+data array。目录覆盖 Scene 与 Auxiliary 两类只读 BVH 流量，并同时计算两种生命周期策略：
+`active_only` 在 operand 被 Unit 接收时失效；`retain_until_overwrite` 继续使用寄存器中未被
+覆盖的残留数据。命中必须由同一个物理 slot location 覆盖所需的全部 32 B sector，不能把
+多个位置的零散 sector 拼成一笔命中；staged tail 因当前没有独立可寻址存储位置而不驻留。
+
+模型假定一次本地 slot-to-slot copy 需要 3 拍且全 RTcore 共享 1 个复制端口，真实 memory
+response 优先。`scene_directory_avoidable_memory_requests/bytes` 表示查目录时发现的候选命中，
+其中源数据也可能在复制完成前被 issue 或 overwrite；因此评估无需额外反压即可实现的收益时，
+应以 `scene_directory_local_copy_completed(_bytes)` 为保守值，并结合
+`scene_directory_local_copy_canceled(_bytes)`、response conflict、queue peak 与
+source-pin conflict 判断是否值得增加端口或 pin/stall。模型是 open-loop（顶层
+`trace_feedback=false`）：它不会取消真实 RTL 访存，也不能直接给出加速比，只用于从同一条
+执行 trace 估计可消除流量和新增本地端口压力。字节比例应以按真实 sector mask 累计的
+`scene_directory_requested_memory_bytes` 为分母。Schema 3 的 ideal shadow cache 仍只统计
+Scene，因此不能拿它的命中率直接与这个 Scene+Auxiliary 目录分母比较。
+
+变更 C++ 统计公式或 `rt_pmu.hpp` 只会增量重编 C++；改变 `rt_pmu.vlt` 的观测信号集合需要
+重新 Verilate 一次，但不会修改 Chisel/RTL，也不进入 DC 综合。之后只改运行时统计公式仍可
+增量编译。`g++ -std=c++20 tests/test_rt_pmu.cpp -o /tmp/test-rt-pmu && /tmp/test-rt-pmu`
+可运行分类、饱和计数、shadow cache、reuse 与精确 transaction 延迟测试。
+
+长时 workload 可另设 `VENTUS_RT_PMU_SAMPLES_JSONL=/绝对路径/samples.jsonl` 和
+`VENTUS_RT_PMU_INTERVAL_CYCLES=100000`。仿真器从复位后的 PMU 观测窗口开始，每达到
+指定周期数就追加并立即刷盘一条 JSON 行；正常结束时还写最后一条不足整周期的快照。
+每行是累计计数和当前 outstanding，不是该区间的增量；相邻两行相减可得到吞吐与停顿。
+`workgroups_dispatched`/`workgroups_finished`、`shader_issued`、`l1d_requests`、各 Unit
+accept/result、fetch request/response、Memory/Commit/publication 计数可帮助区分持续
+推进和等待。外部 `timeout` 强制结束进程时，最后一个采样点之后的不足一个间隔可能丢失，
+但已刷盘的 JSONL 保留；原有 `VENTUS_RT_PMU_JSON` 仍只在正常析构时生成。
+两项环境变量缺一或间隔为零时不开启周期采样。快照只在 C++ 仿真器中实现，不进入综合。
+
 此文件夹下的代码可分为三部分：
 
 1. 生成`libVentusRTL.so`动态库，是对chisel硬件、物理内存、内核函数拆分模块（将内核函数拆分为线程块后提供给硬件）三部分的建模，可视为一个GPU板卡的仿真模型。

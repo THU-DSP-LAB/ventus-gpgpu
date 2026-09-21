@@ -1,14 +1,20 @@
 #include "ventus_rtlsim_impl.hpp"
 #include "Vdut.h"
+#include "Vdut_RtPrimitiveUnit.h"
+#include "Vdut_SM_wrapper.h"
+#include "Vdut___024root.h"
 #include "ventus_rtlsim.h"
 #include "verilated.h"
 #include <algorithm>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
 #include <fmt/core.h>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -21,8 +27,11 @@
 #include <sys/wait.h>
 #include <utility>
 
+#ifdef ENABLE_GVM
 #include "gvm.hpp"
+#endif
 #include "pmu_snapshot_copy.inc"
+#include "rt_pmu_sample.inc"
 
 constexpr uint64_t HALF_CYCLE_TIME = 5;
 
@@ -215,6 +224,40 @@ void ventus_rtlsim_t::constructor(const ventus_rtlsim_config_t* config_) {
     pmu_snapshot.pipeline.resize(pmu_num_sm);
     pmu_snapshot.inst_class.resize(pmu_num_sm);
     pmu_snapshot.dcache.resize(pmu_num_sm);
+    rt_pmu.resize(pmu_num_sm);
+    for (auto& sm : rt_pmu) {
+        sm.backend_transactions.resize(GENERATED_RT_PMU_OUTSTANDING_ENTRIES);
+        sm.pre_node_state.resize(GENERATED_RT_PMU_NODE_UNITS);
+        sm.pre_node_children.resize(GENERATED_RT_PMU_NODE_UNITS);
+        sm.node_owner_children.resize(GENERATED_RT_PMU_NODE_UNITS);
+        sm.pre_primitive_state.resize(GENERATED_RT_PMU_PRIMITIVE_UNITS);
+        sm.pre_primitive_kind.resize(GENERATED_RT_PMU_PRIMITIVE_UNITS);
+    }
+    const char* sample_path = std::getenv("VENTUS_RT_PMU_SAMPLES_JSONL");
+    const char* interval_text = std::getenv("VENTUS_RT_PMU_INTERVAL_CYCLES");
+    if (sample_path && *sample_path && interval_text && *interval_text) {
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(interval_text, &end, 10);
+        if (errno || end == interval_text || *end || parsed == 0 ||
+            parsed > std::numeric_limits<uint64_t>::max() / 2) {
+            logger->error("Invalid VENTUS_RT_PMU_INTERVAL_CYCLES={}", interval_text);
+        } else {
+            std::ofstream out(sample_path, std::ios::trunc);
+            if (!out) {
+                logger->error("Cannot open RT PMU samples {}", sample_path);
+            } else {
+                rt_pmu_samples_path = sample_path;
+                rt_pmu_sample_interval_cycles = static_cast<uint64_t>(parsed);
+                rt_pmu_next_sample_cycle = rt_pmu_sample_interval_cycles;
+                logger->info("RT PMU periodic samples: {} every {} cycles", rt_pmu_samples_path,
+                             rt_pmu_sample_interval_cycles);
+            }
+        }
+    } else if ((sample_path && *sample_path) || (interval_text && *interval_text)) {
+        logger->warn("RT PMU periodic samples require both VENTUS_RT_PMU_SAMPLES_JSONL and "
+                     "VENTUS_RT_PMU_INTERVAL_CYCLES");
+    }
 
     // waveform traces (FST)
     if (config.waveform.enable) {
@@ -308,6 +351,7 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
     // Check for Valid-Ready fire
     //
     if (dut->clock == 1) {
+        sample_rt_pmu_preedge();
         // Thread-block dispatch to GPU (handshake OK)
         if (dut->io_host_req_valid && dut->io_host_req_ready) {
             uint32_t wg_id = dut->io_host_req_bits_host_wg_id;
@@ -315,6 +359,7 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
             std::string kernel_name;
             assert(cta->wg_get_info(kernel_name, kernel_id, wg_idx));
             cta->wg_dispatched();
+            ++workgroups_dispatched;
             logger->debug(fmt::format(
                 "block{0:<2} dispatched to GPU (kernel{1:<2} {2} block{3:<2})", wg_id, kernel_id, kernel_name, wg_idx
             ));
@@ -323,6 +368,7 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
         if (dut->io_host_rsp_valid && dut->io_host_rsp_ready) {
             uint32_t wg_id = dut->io_host_rsp_bits_inflight_wg_buffer_host_wf_done_wg_id;
             cta->wg_finish(wg_id);
+            ++workgroups_finished;
         }
         dut->io_icache_invalidate = need_icache_invalidate;
         need_icache_invalidate = false;
@@ -332,6 +378,9 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
     // Eval
     //
     dut->eval();
+    if (dut->clock == 1) {
+        sample_rt_pmu_postedge();
+    }
     waveform_dump();
     if (dut->clock == 1 && need_perf_dump_summary) {
         need_perf_dump_summary = false;
@@ -380,7 +429,10 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
     step_status.idle = cta->is_idle();
     sample_pmu_snapshot();
     update_pmu_watchdog();
-    if (!step_status.time_exceed && !step_status.error && contextp->time() % config.snapshot.time_interval == 0) {
+    write_rt_pmu_sample();
+    if (config.snapshot.enable && config.snapshot.time_interval != 0 &&
+        !step_status.time_exceed && !step_status.error &&
+        contextp->time() % config.snapshot.time_interval == 0) {
         snapshot_fork();
     }
 
@@ -389,6 +441,477 @@ const ventus_rtlsim_step_result_t* ventus_rtlsim_t::step() {
 
 void ventus_rtlsim_t::sample_pmu_snapshot() {
     copy_pmu_counters_from_dut();
+}
+
+void ventus_rtlsim_t::write_rt_pmu_sample(bool final) {
+    if (!rt_pmu_sample_interval_cycles || !rt_pmu_has_window || rt_pmu.empty()) return;
+    const uint64_t cycle = rt_pmu[0].cycles.value;
+    if (cycle == rt_pmu_last_sample_cycle || (!final && cycle < rt_pmu_next_sample_cycle)) return;
+    std::ofstream out(rt_pmu_samples_path, std::ios::app);
+    if (!out) {
+        logger->error("Cannot append RT PMU sample {}", rt_pmu_samples_path);
+        rt_pmu_sample_interval_cycles = 0;
+        return;
+    }
+    out << "{\"schema\":4,\"cycle\":" << cycle
+        << ",\"sim_time\":" << contextp->time()
+        << ",\"final\":" << (final ? "true" : "false")
+        << ",\"workgroups_dispatched\":" << workgroups_dispatched
+        << ",\"workgroups_finished\":" << workgroups_finished
+        << ",\"sms\":[";
+    for (size_t sm = 0; sm < rt_pmu.size(); ++sm) {
+        if (sm) out << ',';
+        const auto& pmu = rt_pmu[sm];
+        const auto& pipe = pmu_snapshot.pipeline[sm];
+        const auto& dcache = pmu_snapshot.dcache[sm];
+        auto scalar = [&](const char* name, const rt_pmu_counter_t& counter) {
+            out << ",\"" << name << "\":" << counter.value;
+        };
+        auto counters = [&](const char* name, const auto& values) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << values[i].value;
+            }
+            out << ']';
+        };
+        auto gauges = [&](const char* name, const auto& values) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << values[i];
+            }
+            out << ']';
+        };
+        auto latency_values = [&](const char* name, const auto& values, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << select(values[i]);
+            }
+            out << ']';
+        };
+        auto shadow_values = [&](const char* name, const auto& values, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << select(values[i]).value;
+            }
+            out << ']';
+        };
+        auto directory_values = [&](const char* name, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < pmu.scene_slot_directories.size(); ++i) {
+                if (i) out << ',';
+                out << select(pmu.scene_slot_directories[i]);
+            }
+            out << ']';
+        };
+        out << "{\"sm\":" << sm
+            << ",\"shader_issued\":" << pipe.total_scalar_issued + pipe.total_vector_issued
+            << ",\"l1d_requests\":" << dcache.total_req;
+        counters("node_accept", pmu.node_accept);
+        counters("node_result", pmu.node_result);
+        counters("node_compute_cycles", pmu.node_compute_cycles);
+        counters("node_output_held_cycles", pmu.node_output_held_cycles);
+        counters("node_credit_wait_cycles", pmu.node_credit_wait_cycles);
+        counters("primitive_accept", pmu.primitive_accept);
+        counters("primitive_result", pmu.primitive_result);
+        counters("primitive_compute_cycles", pmu.primitive_compute_cycles);
+        counters("primitive_output_held_cycles", pmu.primitive_output_held_cycles);
+        counters("primitive_credit_wait_cycles", pmu.primitive_credit_wait_cycles);
+        scalar("instance_accept", pmu.instance_accept);
+        scalar("instance_result", pmu.instance_result);
+        scalar("instance_compute_cycles", pmu.instance_compute_cycles);
+        counters("fetch_request_accept", pmu.fetch_request_accept);
+        counters("fetch_request_stall_cycles", pmu.fetch_request_stall_cycles);
+        counters("fetch_response_accept", pmu.fetch_response_accept);
+        counters("fetch_response_stall_cycles", pmu.fetch_response_stall_cycles);
+        gauges("fetch_outstanding", pmu.fetch_outstanding);
+        counters("memory_request_accept", pmu.memory_request_accept);
+        counters("memory_request_stall_cycles", pmu.memory_request_stall_cycles);
+        counters("commit_offer_accept", pmu.commit_offer_accept);
+        counters("commit_offer_stall_cycles", pmu.commit_offer_stall_cycles);
+        scalar("commit_completion_accept", pmu.commit_completion_accept);
+        scalar("publication_memory_request_accept", pmu.publication_memory_request_accept);
+        scalar("publication_memory_response_accept", pmu.publication_memory_response_accept);
+        out << ",\"publication_outstanding\":" << pmu.publication_outstanding;
+        scalar("boundary_ack_accept", pmu.boundary_ack_accept);
+        scalar("scene_read_requests", pmu.scene_read_requests);
+        out << ",\"scene_unique_lines\":" << pmu.scene_unique_lines.size();
+        scalar("scene_repeated_line_requests", pmu.scene_repeated_line_requests);
+        counters("scene_reuse_distance_histogram", pmu.scene_reuse_distance_histogram);
+        shadow_values("scene_shadow_hits", pmu.scene_shadow_caches,
+                      [](const auto& cache) -> const auto& { return cache.rt_hits; });
+        shadow_values("scene_shadow_misses", pmu.scene_shadow_caches,
+                      [](const auto& cache) -> const auto& { return cache.rt_misses; });
+        directory_values("scene_directory_requests",
+                         [](const auto& directory) { return directory.scene_requests.value; });
+        directory_values("scene_directory_requested_memory_bytes",
+                         [](const auto& directory) { return directory.requested_memory_bytes.value; });
+        directory_values("scene_directory_resident_active_hits",
+                         [](const auto& directory) { return directory.resident_active_hits.value; });
+        directory_values("scene_directory_resident_retained_hits",
+                         [](const auto& directory) { return directory.resident_retained_hits.value; });
+        directory_values("scene_directory_inflight_merge_hits",
+                         [](const auto& directory) { return directory.inflight_merge_hits.value; });
+        directory_values("scene_directory_misses",
+                         [](const auto& directory) { return directory.misses.value; });
+        directory_values("scene_directory_avoidable_memory_requests",
+                         [](const auto& directory) { return directory.avoidable_memory_requests.value; });
+        directory_values("scene_directory_local_copy_completed",
+                         [](const auto& directory) { return directory.local_copy_completed.value; });
+        directory_values("scene_directory_local_copy_completed_bytes",
+                         [](const auto& directory) { return directory.local_copy_completed_bytes.value; });
+        directory_values("scene_directory_local_copy_queue_depth",
+                         [](const auto& directory) { return directory.copy_jobs.size(); });
+        counters("rt_l1d_read_hits", pmu.rt_l1d_read_hits_by_role);
+        counters("rt_l1d_read_misses", pmu.rt_l1d_read_misses_by_role);
+        counters("rt_l1d_write_hits", pmu.rt_l1d_write_hits_by_role);
+        counters("rt_l1d_write_misses", pmu.rt_l1d_write_misses_by_role);
+        scalar("shared_shadow_rt_hits", pmu.shared_l1d_shadow.rt_hits);
+        scalar("shared_shadow_rt_misses", pmu.shared_l1d_shadow.rt_misses);
+        scalar("shared_shadow_lsu_hits", pmu.shared_l1d_shadow.lsu_hits);
+        scalar("shared_shadow_lsu_misses", pmu.shared_l1d_shadow.lsu_misses);
+        scalar("shared_shadow_rt_lines_evicted_by_lsu", pmu.shared_l1d_shadow.rt_lines_evicted_by_lsu);
+        scalar("shared_shadow_lsu_lines_evicted_by_rt", pmu.shared_l1d_shadow.lsu_lines_evicted_by_rt);
+        counters("rt_l1d_physical_requests", pmu.rt_l1d_physical_requests_by_role);
+        counters("rt_l1d_classification_events", pmu.rt_l1d_classification_events_by_role);
+        counters("rt_l1d_first_classification", pmu.rt_l1d_first_classification_by_role);
+        counters("rt_l1d_first_classification_from_replay", pmu.rt_l1d_first_classification_from_replay_by_role);
+        counters("rt_l1d_first_classification_uncached", pmu.rt_l1d_first_classification_uncached_by_role);
+        counters("rt_l1d_response_without_classification", pmu.rt_l1d_response_without_classification_by_role);
+        latency_values("backend_response_latency_count", pmu.backend_response_latency,
+                       [](const auto& stats) { return stats.count.value; });
+        latency_values("backend_response_latency_total_cycles", pmu.backend_response_latency,
+                       [](const auto& stats) { return stats.total_cycles.value; });
+        latency_values("backend_response_latency_max_cycles", pmu.backend_response_latency,
+                       [](const auto& stats) { return stats.max_cycles; });
+        scalar("memory_observer_request_mismatch", pmu.memory_observer_request_mismatch);
+        scalar("memory_observer_response_mismatch", pmu.memory_observer_response_mismatch);
+        scalar("l1d_classification_unmatched", pmu.l1d_classification_unmatched);
+        out << '}';
+    }
+    out << "]}\n" << std::flush;
+    if (!out) logger->error("Failed to flush RT PMU sample {}", rt_pmu_samples_path);
+    rt_pmu_last_sample_cycle = cycle;
+    if (cycle >= rt_pmu_next_sample_cycle) {
+        rt_pmu_next_sample_cycle = cycle > std::numeric_limits<uint64_t>::max() - rt_pmu_sample_interval_cycles
+            ? std::numeric_limits<uint64_t>::max()
+            : cycle + rt_pmu_sample_interval_cycles;
+    }
+}
+
+void ventus_rtlsim_t::write_rt_pmu_report() const {
+    for (size_t sm = 0; sm < rt_pmu.size(); ++sm) {
+        const auto& pmu = rt_pmu[sm];
+        logger->info(
+            "RT PMU SM{}: cycles={}, node accept={}, triangle accept={}, procedural accept={}, "
+            "triangle waiting for all-Procedural units={} cycles",
+            sm, pmu.cycles.value,
+            pmu.node_accept[0].value + pmu.node_accept[1].value +
+                pmu.node_accept[2].value + pmu.node_accept[3].value + pmu.node_accept[4].value,
+            pmu.primitive_accept[0].value, pmu.primitive_accept[1].value,
+            pmu.triangle_wait_all_procedural.value
+        );
+    }
+
+    const char* path = std::getenv("VENTUS_RT_PMU_JSON");
+    if (!path || !*path) return;
+    std::ofstream out(path, std::ios::trunc);
+    if (!out) {
+        logger->error("Cannot open RT PMU report {}", path);
+        return;
+    }
+    out << "{\"schema\":4,\"sampling\":\"pre-posedge handshake; post-posedge output transition\","
+        << "\"memory_role_order\":[\"ray_state\",\"scene\",\"auxiliary\",\"resume_s3\",\"resume_s6\",\"other\"],"
+        << "\"commit_offer_order\":[\"node\",\"primitive\",\"instance\",\"stack\",\"node_fault\",\"primitive_fault\",\"instance_fault\",\"frontier_fault\"],"
+        << "\"histogram_upper_bounds_cycles_or_requests\":[1,2,4,8,16,32,64,128,256,512,1024,4096,16384,18446744073709551615],"
+        << "\"scene_shadow_cache_configs\":[{\"bytes\":1024,\"ways\":2},{\"bytes\":2048,\"ways\":2},{\"bytes\":4096,\"ways\":2},{\"bytes\":8192,\"ways\":2},{\"bytes\":16384,\"ways\":4},{\"bytes\":32768,\"ways\":4}],"
+        << "\"scene_slot_directory_policies\":[\"active_only\",\"retain_until_overwrite\"],"
+        << "\"scene_slot_directory_model\":{\"roles\":[\"scene\",\"auxiliary\"],\"line_bytes\":128,\"sector_bytes\":32,\"local_copy_latency_cycles\":3,\"local_copy_ports\":1,\"trace_feedback\":false},"
+        << "\"shared_l1d_shadow_config\":{\"bytes\":8192,\"ways\":2,\"line_bytes\":128},"
+        << "\"time_unit_per_cycle\":" << 2 * HALF_CYCLE_TIME
+        << ",\"window_valid\":" << (rt_pmu_has_window ? "true" : "false")
+        << ",\"begin_time\":" << rt_pmu_begin_time
+        << ",\"end_time\":" << rt_pmu_end_time << ",\"sms\":[";
+    for (size_t sm = 0; sm < rt_pmu.size(); ++sm) {
+        if (sm) out << ',';
+        const auto& pmu = rt_pmu[sm];
+        bool overflow = false;
+        auto scalar = [&](const char* name, const rt_pmu_counter_t& c) {
+            out << ",\"" << name << "\":" << c.value;
+            overflow |= c.overflow;
+        };
+        auto array = [&](const char* name, const auto& values) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << values[i].value;
+                overflow |= values[i].overflow;
+            }
+            out << ']';
+        };
+        auto latency_array = [&](const char* name, const auto& values, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << select(values[i]);
+                overflow |= values[i].count.overflow || values[i].total_cycles.overflow;
+            }
+            out << ']';
+        };
+        auto latency_histograms = [&](const char* name, const auto& values) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << '[';
+                for (size_t bucket = 0; bucket < values[i].histogram.size(); ++bucket) {
+                    if (bucket) out << ',';
+                    out << values[i].histogram[bucket].value;
+                    overflow |= values[i].histogram[bucket].overflow;
+                }
+                out << ']';
+            }
+            out << ']';
+        };
+        auto shadow_array = [&](const char* name, const auto& values, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                const auto& counter = select(values[i]);
+                out << counter.value;
+                overflow |= counter.overflow;
+            }
+            out << ']';
+        };
+        auto directory_array = [&](const char* name, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < pmu.scene_slot_directories.size(); ++i) {
+                if (i) out << ',';
+                const auto& counter = select(pmu.scene_slot_directories[i]);
+                out << counter.value;
+                overflow |= counter.overflow;
+            }
+            out << ']';
+        };
+        auto directory_gauge = [&](const char* name, const auto& select) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < pmu.scene_slot_directories.size(); ++i) {
+                if (i) out << ',';
+                out << select(pmu.scene_slot_directories[i]);
+            }
+            out << ']';
+        };
+        out << "{\"sm\":" << sm;
+        scalar("cycles", pmu.cycles);
+        array("node_accept_by_active_children", pmu.node_accept);
+        array("node_result_by_active_children", pmu.node_result);
+        array("node_compute_cycles_by_active_children", pmu.node_compute_cycles);
+        array("node_output_held_cycles_by_active_children", pmu.node_output_held_cycles);
+        array("node_credit_wait_cycles_by_active_children", pmu.node_credit_wait_cycles);
+        array("primitive_accept_triangle_procedural_other", pmu.primitive_accept);
+        array("primitive_result_triangle_procedural_other", pmu.primitive_result);
+        array("primitive_compute_cycles_triangle_procedural_other", pmu.primitive_compute_cycles);
+        array("primitive_output_held_cycles_triangle_procedural_other", pmu.primitive_output_held_cycles);
+        array("primitive_credit_wait_cycles_triangle_procedural_other", pmu.primitive_credit_wait_cycles);
+        scalar("triangle_wait_all_procedural_cycles", pmu.triangle_wait_all_procedural);
+        scalar("node_wait_all_busy_cycles", pmu.node_wait_all_busy);
+        scalar("instance_accept", pmu.instance_accept);
+        scalar("instance_result", pmu.instance_result);
+        scalar("instance_compute_cycles", pmu.instance_compute_cycles);
+        scalar("instance_output_held_cycles", pmu.instance_output_held_cycles);
+        scalar("instance_credit_wait_cycles", pmu.instance_credit_wait_cycles);
+        array("fetch_request_accept_by_role", pmu.fetch_request_accept);
+        array("fetch_request_stall_cycles_by_role", pmu.fetch_request_stall_cycles);
+        array("fetch_response_accept_by_role", pmu.fetch_response_accept);
+        array("fetch_response_stall_cycles_by_role", pmu.fetch_response_stall_cycles);
+        array("fetch_response_wait_cycles_by_role", pmu.fetch_response_wait_cycles);
+        auto unsigned_array = [&](const char* name, const auto& values) {
+            out << ",\"" << name << "\":[";
+            for (size_t i = 0; i < values.size(); ++i) {
+                if (i) out << ',';
+                out << values[i];
+            }
+            out << ']';
+        };
+        unsigned_array("fetch_outstanding_at_end_by_role", pmu.fetch_outstanding);
+        unsigned_array("fetch_outstanding_peak_by_role", pmu.fetch_outstanding_peak);
+        scalar("fetch_unmatched_response", pmu.fetch_unmatched_response);
+        scalar("fetch_outstanding_overflow", pmu.fetch_outstanding_overflow);
+        array("memory_request_accept_by_role", pmu.memory_request_accept);
+        array("memory_request_stall_cycles_by_role", pmu.memory_request_stall_cycles);
+        array("commit_offer_accept_by_source", pmu.commit_offer_accept);
+        array("commit_offer_stall_cycles_by_source", pmu.commit_offer_stall_cycles);
+        scalar("commit_control_write_accept", pmu.commit_control_write_accept);
+        scalar("commit_completion_accept", pmu.commit_completion_accept);
+        scalar("private_publication_accept", pmu.private_publication_accept);
+        scalar("private_publication_stall_cycles", pmu.private_publication_stall_cycles);
+        scalar("boundary_publication_accept", pmu.boundary_publication_accept);
+        scalar("boundary_publication_stall_cycles", pmu.boundary_publication_stall_cycles);
+        scalar("publication_memory_request_accept", pmu.publication_memory_request_accept);
+        scalar("publication_memory_request_stall_cycles", pmu.publication_memory_request_stall_cycles);
+        scalar("publication_memory_response_accept", pmu.publication_memory_response_accept);
+        scalar("publication_memory_response_stall_cycles", pmu.publication_memory_response_stall_cycles);
+        scalar("publication_response_wait_cycles", pmu.publication_response_wait_cycles);
+        out << ",\"publication_outstanding_at_end\":" << pmu.publication_outstanding;
+        out << ",\"publication_outstanding_peak\":" << pmu.publication_outstanding_peak;
+        scalar("publication_unmatched_response", pmu.publication_unmatched_response);
+        scalar("publication_outstanding_overflow", pmu.publication_outstanding_overflow);
+        scalar("private_ack_accept", pmu.private_ack_accept);
+        scalar("private_ack_stall_cycles", pmu.private_ack_stall_cycles);
+        scalar("boundary_ack_accept", pmu.boundary_ack_accept);
+        scalar("boundary_ack_stall_cycles", pmu.boundary_ack_stall_cycles);
+        scalar("scene_read_requests", pmu.scene_read_requests);
+        out << ",\"scene_unique_lines\":" << pmu.scene_unique_lines.size();
+        scalar("scene_repeated_line_requests", pmu.scene_repeated_line_requests);
+        array("scene_reuse_distance_histogram", pmu.scene_reuse_distance_histogram);
+        shadow_array("scene_shadow_hits", pmu.scene_shadow_caches,
+                     [](const auto& cache) -> const auto& { return cache.rt_hits; });
+        shadow_array("scene_shadow_misses", pmu.scene_shadow_caches,
+                     [](const auto& cache) -> const auto& { return cache.rt_misses; });
+        directory_array("scene_directory_requests", [](const auto& directory) -> const auto& {
+            return directory.scene_requests;
+        });
+        directory_array("scene_directory_requested_memory_bytes", [](const auto& directory) -> const auto& {
+            return directory.requested_memory_bytes;
+        });
+        directory_array("scene_directory_resident_active_hits", [](const auto& directory) -> const auto& {
+            return directory.resident_active_hits;
+        });
+        directory_array("scene_directory_resident_retained_hits", [](const auto& directory) -> const auto& {
+            return directory.resident_retained_hits;
+        });
+        directory_array("scene_directory_inflight_merge_hits", [](const auto& directory) -> const auto& {
+            return directory.inflight_merge_hits;
+        });
+        directory_array("scene_directory_partial_resident_matches", [](const auto& directory) -> const auto& {
+            return directory.partial_resident_matches;
+        });
+        directory_array("scene_directory_partial_filling_matches", [](const auto& directory) -> const auto& {
+            return directory.partial_filling_matches;
+        });
+        directory_array("scene_directory_misses", [](const auto& directory) -> const auto& {
+            return directory.misses;
+        });
+        directory_array("scene_directory_cross_target_resident_hits", [](const auto& directory) -> const auto& {
+            return directory.cross_target_resident_hits;
+        });
+        directory_array("scene_directory_cross_target_merge_hits", [](const auto& directory) -> const auto& {
+            return directory.cross_target_merge_hits;
+        });
+        directory_array("scene_directory_avoidable_memory_requests", [](const auto& directory) -> const auto& {
+            return directory.avoidable_memory_requests;
+        });
+        directory_array("scene_directory_avoidable_memory_bytes", [](const auto& directory) -> const auto& {
+            return directory.avoidable_memory_bytes;
+        });
+        directory_array("scene_directory_resident_overwrite_invalidations", [](const auto& directory) -> const auto& {
+            return directory.resident_overwrite_invalidations;
+        });
+        directory_array("scene_directory_resident_issue_invalidations", [](const auto& directory) -> const auto& {
+            return directory.resident_issue_invalidations;
+        });
+        directory_array("scene_directory_slot_owner_mismatch", [](const auto& directory) -> const auto& {
+            return directory.slot_owner_mismatch;
+        });
+        directory_array("scene_directory_response_unmatched", [](const auto& directory) -> const auto& {
+            return directory.response_unmatched;
+        });
+        directory_array("scene_directory_response_faults", [](const auto& directory) -> const auto& {
+            return directory.response_faults;
+        });
+        directory_array("scene_directory_local_copy_enqueued", [](const auto& directory) -> const auto& {
+            return directory.local_copy_enqueued;
+        });
+        directory_array("scene_directory_local_copy_completed", [](const auto& directory) -> const auto& {
+            return directory.local_copy_completed;
+        });
+        directory_array("scene_directory_local_copy_completed_bytes", [](const auto& directory) -> const auto& {
+            return directory.local_copy_completed_bytes;
+        });
+        directory_array("scene_directory_local_copy_response_conflict_cycles", [](const auto& directory) -> const auto& {
+            return directory.local_copy_response_conflict_cycles;
+        });
+        directory_array("scene_directory_local_copy_queueing_cycles", [](const auto& directory) -> const auto& {
+            return directory.local_copy_queueing_cycles;
+        });
+        directory_array("scene_directory_local_copy_canceled", [](const auto& directory) -> const auto& {
+            return directory.local_copy_canceled;
+        });
+        directory_array("scene_directory_local_copy_canceled_bytes", [](const auto& directory) -> const auto& {
+            return directory.local_copy_canceled_bytes;
+        });
+        directory_array("scene_directory_source_pin_conflicts", [](const auto& directory) -> const auto& {
+            return directory.source_pin_conflicts;
+        });
+        directory_gauge("scene_directory_local_copy_queue_peak", [](const auto& directory) {
+            return directory.local_copy_queue_peak;
+        });
+        directory_gauge("scene_directory_local_copy_queue_at_end", [](const auto& directory) {
+            return directory.copy_jobs.size();
+        });
+        directory_gauge("scene_directory_pending_requests_at_end", [](const auto& directory) {
+            return directory.pending_requests();
+        });
+        directory_gauge("scene_directory_resident_locations_at_end", [](const auto& directory) {
+            return directory.resident_locations();
+        });
+        array("rt_l1d_read_hits_by_role", pmu.rt_l1d_read_hits_by_role);
+        array("rt_l1d_read_misses_by_role", pmu.rt_l1d_read_misses_by_role);
+        array("rt_l1d_write_hits_by_role", pmu.rt_l1d_write_hits_by_role);
+        array("rt_l1d_write_misses_by_role", pmu.rt_l1d_write_misses_by_role);
+        scalar("shared_shadow_rt_hits", pmu.shared_l1d_shadow.rt_hits);
+        scalar("shared_shadow_rt_misses", pmu.shared_l1d_shadow.rt_misses);
+        scalar("shared_shadow_lsu_hits", pmu.shared_l1d_shadow.lsu_hits);
+        scalar("shared_shadow_lsu_misses", pmu.shared_l1d_shadow.lsu_misses);
+        scalar("shared_shadow_rt_lines_evicted_by_lsu", pmu.shared_l1d_shadow.rt_lines_evicted_by_lsu);
+        scalar("shared_shadow_lsu_lines_evicted_by_rt", pmu.shared_l1d_shadow.lsu_lines_evicted_by_rt);
+        array("rt_l1d_physical_requests_by_role", pmu.rt_l1d_physical_requests_by_role);
+        array("rt_l1d_classification_events_by_role", pmu.rt_l1d_classification_events_by_role);
+        array("rt_l1d_first_classification_by_role", pmu.rt_l1d_first_classification_by_role);
+        array("rt_l1d_first_classification_from_replay_by_role", pmu.rt_l1d_first_classification_from_replay_by_role);
+        array("rt_l1d_first_classification_uncached_by_role", pmu.rt_l1d_first_classification_uncached_by_role);
+        array("rt_l1d_response_without_classification_by_role", pmu.rt_l1d_response_without_classification_by_role);
+        latency_array("logical_to_backend_latency_count_by_role", pmu.logical_to_backend_latency,
+                      [](const auto& stats) { return stats.count.value; });
+        latency_array("logical_to_backend_latency_total_cycles_by_role", pmu.logical_to_backend_latency,
+                      [](const auto& stats) { return stats.total_cycles.value; });
+        latency_array("logical_to_backend_latency_min_cycles_by_role", pmu.logical_to_backend_latency,
+                      [](const auto& stats) { return stats.reported_min(); });
+        latency_array("logical_to_backend_latency_max_cycles_by_role", pmu.logical_to_backend_latency,
+                      [](const auto& stats) { return stats.max_cycles; });
+        latency_histograms("logical_to_backend_latency_histogram_by_role", pmu.logical_to_backend_latency);
+        latency_array("backend_response_latency_count_by_role", pmu.backend_response_latency,
+                      [](const auto& stats) { return stats.count.value; });
+        latency_array("backend_response_latency_total_cycles_by_role", pmu.backend_response_latency,
+                      [](const auto& stats) { return stats.total_cycles.value; });
+        latency_array("backend_response_latency_min_cycles_by_role", pmu.backend_response_latency,
+                      [](const auto& stats) { return stats.reported_min(); });
+        latency_array("backend_response_latency_max_cycles_by_role", pmu.backend_response_latency,
+                      [](const auto& stats) { return stats.max_cycles; });
+        latency_histograms("backend_response_latency_histogram_by_role", pmu.backend_response_latency);
+        latency_array("end_to_end_response_latency_count_by_role", pmu.end_to_end_response_latency,
+                      [](const auto& stats) { return stats.count.value; });
+        latency_array("end_to_end_response_latency_total_cycles_by_role", pmu.end_to_end_response_latency,
+                      [](const auto& stats) { return stats.total_cycles.value; });
+        latency_array("end_to_end_response_latency_min_cycles_by_role", pmu.end_to_end_response_latency,
+                      [](const auto& stats) { return stats.reported_min(); });
+        latency_array("end_to_end_response_latency_max_cycles_by_role", pmu.end_to_end_response_latency,
+                      [](const auto& stats) { return stats.max_cycles; });
+        latency_histograms("end_to_end_response_latency_histogram_by_role", pmu.end_to_end_response_latency);
+        scalar("memory_observer_request_mismatch", pmu.memory_observer_request_mismatch);
+        scalar("memory_observer_response_mismatch", pmu.memory_observer_response_mismatch);
+        scalar("l1d_classification_unmatched", pmu.l1d_classification_unmatched);
+        out << ",\"logical_request_queue_at_end\":" << pmu.logical_requests.size();
+        uint64_t backend_outstanding = 0;
+        for (const auto& transaction : pmu.backend_transactions) backend_outstanding += transaction.valid;
+        out << ",\"backend_observer_outstanding_at_end\":" << backend_outstanding;
+        overflow |= pmu.fetch_outstanding_overflow.value != 0 || pmu.publication_outstanding_overflow.value != 0;
+        out << ",\"overflow\":" << (overflow ? "true" : "false") << '}';
+    }
+    out << "]}\n";
+    if (!out) logger->error("Failed to write RT PMU report {}", path);
 }
 
 ventus_rtlsim_pmu_t ventus_rtlsim_t::pmu_view() const {
@@ -468,6 +991,10 @@ void ventus_rtlsim_t::destructor(bool snapshot_rollback_forcing) {
         }
     }
 
+    if (!snapshots.is_child) {
+        write_rt_pmu_sample(true);
+        write_rt_pmu_report();
+    }
     if (tfp)
         tfp->close();
     dut->final();                  // Final model cleanup

@@ -3,6 +3,7 @@
 #include "Vdut.h"
 #include "cta_sche_wrapper.hpp"
 #include "physical_mem.hpp"
+#include "rt_pmu.hpp"
 #include "ventus_rtlsim.h"
 #include <deque>
 #include <memory>
@@ -42,9 +43,19 @@ extern "C" struct ventus_rtlsim_t {
     ventus_rtlsim_config_t config;
     ventus_rtlsim_step_result_t step_status;
     ventus_rtlsim_pmu_storage_t pmu_snapshot;
+    std::vector<rt_pmu_sm_t> rt_pmu;
+    bool rt_pmu_has_window = false;
+    uint64_t rt_pmu_begin_time = 0;
+    uint64_t rt_pmu_end_time = 0;
     uint32_t pmu_num_sm = 0;
     uint64_t last_pmu_progress_time = 0;
     uint64_t last_pmu_progress_value = 0;
+    uint64_t rt_pmu_sample_interval_cycles = 0;
+    uint64_t rt_pmu_next_sample_cycle = 0;
+    uint64_t rt_pmu_last_sample_cycle = 0;
+    uint64_t workgroups_dispatched = 0;
+    uint64_t workgroups_finished = 0;
+    std::string rt_pmu_samples_path;
     std::unique_ptr<PhysicalMemory> pmem;
 #ifdef ENABLE_GVM
     gvm_t gvm;
@@ -59,6 +70,10 @@ extern "C" struct ventus_rtlsim_t {
     void dump_testcase_pmu_summary();
     ventus_rtlsim_pmu_t pmu_view() const;
     void sample_pmu_snapshot();
+    void sample_rt_pmu_preedge();
+    void sample_rt_pmu_postedge();
+    void write_rt_pmu_report() const;
+    void write_rt_pmu_sample(bool final = false);
     void update_pmu_watchdog();
     void copy_pmu_counters_from_dut();
 
