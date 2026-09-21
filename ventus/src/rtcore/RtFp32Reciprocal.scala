@@ -130,6 +130,10 @@ private class RtRcpParallelProducts extends Module {
   io.out.bits.quadratic := RegEnable(quadratic.io.result(26, 0), advance)
 }
 
+object RtFp32Reciprocal {
+  val latency = 7
+}
+
 /** FP32-only reciprocal structural adaptation of the supplied UNFU pipeline.
   *
   * Seven cycles, II=1 without stalls. Preserve the independently generated RT

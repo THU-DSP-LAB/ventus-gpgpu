@@ -426,11 +426,10 @@ private object RtPrimitiveMicrocode {
                     issueReciprocal: Boolean = false): Cycle =
     Cycle(addOp, mulOp, issueReciprocal)
 
-  /** Resource-constrained static schedule for one FADD and one FMUL.  The
-    * arithmetic association is identical to the former 47-op serial program;
-    * only independent operations overlap.  Determinant reciprocal starts as
-    * soon as Det is available and drains underneath numerator computation. */
-  val program: Seq[Cycle] = Seq(
+  /** Dependency-ordered arithmetic facts. The schedule below preserves every
+    * operation and its FP association, but does not impose a barrier between
+    * two unrelated facts merely because they appeared in adjacent rows here. */
+  private val facts: Seq[Cycle] = Seq(
     cycle(sub(E20, 6, 0)),
     cycle(sub(E22, 8, 2), mul(P2b, 13, E20)),
     cycle(sub(Tv0, 9, 0), mul(P1b, 12, E22)),
@@ -460,7 +459,64 @@ private object RtPrimitiveMicrocode {
     cycle(add(Vn, VnSum, VnM2), mul(TScaled, Tn, InvDet)),
     cycle(mulOp = mul(VScaled, Vn, InvDet))
   )
-  require(program.length == 28)
+
+  private case class Work(order: Int, kind: Int, destination: Int,
+                          sources: Seq[Int], latency: Int,
+                          addOp: AddOp = noAdd, mulOp: MulOp = noMul)
+  private val work: Seq[Work] = facts.flatMap { entry =>
+    Seq(
+      Option.when(entry.add.valid)(Work(0, 0, entry.add.destination,
+        Seq(entry.add.a, entry.add.b), RtFp32Pipeline.addLatency, addOp = entry.add)),
+      Option.when(entry.mul.valid)(Work(0, 1, entry.mul.destination,
+        Seq(entry.mul.a, entry.mul.b), RtFp32Pipeline.multiplyLatency, mulOp = entry.mul)),
+      Option.when(entry.issueReciprocal)(Work(0, 2, InvDet,
+        Seq(Det), RtFp32Reciprocal.latency))
+    ).flatten
+  }.zipWithIndex.map { case (operation, index) => operation.copy(order = index) }
+  require(work.map(_.destination).distinct.size == work.size,
+    "triangle schedule requires unique intermediate destinations")
+  require(work.flatMap(_.sources).filter(_ >= 15).forall(work.map(_.destination).contains),
+    "triangle schedule has an unproduced source")
+
+  private val followers = work.flatMap(operation =>
+    operation.sources.map(_ -> operation)).groupMap(_._1)(_._2)
+  private val priorityCache = scala.collection.mutable.Map.empty[Int, Int]
+  private def priority(operation: Work): Int =
+    priorityCache.getOrElseUpdate(operation.order,
+      operation.latency + 1 + followers.getOrElse(operation.destination, Seq.empty)
+        .map(priority).foldLeft(0)(math.max))
+
+  /** Elaboration-time list scheduling: at most one add, one multiply and one
+    * reciprocal launch per cycle. Fixed FP latencies leave explicit bubbles
+    * only where the dependency graph needs them; runtime ready checks remain
+    * as a safety net and never permit a premature operand read. */
+  private def schedule(): Seq[Cycle] = {
+    val readyAt = Array.fill(ValueCount)(Int.MaxValue)
+    for (index <- 0 until 15) { readyAt(index) = 0 }
+    val pending = scala.collection.mutable.ArrayBuffer.from(work)
+    val issued = scala.collection.mutable.ArrayBuffer.empty[Cycle]
+    var cycleIndex = 0
+    while (pending.nonEmpty) {
+      require(cycleIndex < 256, "triangle static schedule did not converge")
+      val available = pending.filter(operation =>
+        operation.sources.forall(source => readyAt(source) <= cycleIndex)).toSeq
+      def select(kind: Int): Option[Work] = available.filter(_.kind == kind)
+        .sortBy(operation => (-priority(operation), operation.order)).headOption
+      val addWork = select(0)
+      val mulWork = select(1)
+      val reciprocalWork = select(2)
+      for (operation <- Seq(addWork, mulWork, reciprocalWork).flatten) {
+        pending -= operation
+        readyAt(operation.destination) = cycleIndex + operation.latency + 1
+      }
+      issued += Cycle(addWork.map(_.addOp).getOrElse(noAdd),
+        mulWork.map(_.mulOp).getOrElse(noMul), reciprocalWork.nonEmpty)
+      cycleIndex += 1
+    }
+    require(Seq(UScaled, VScaled, TScaled).forall(readyAt(_) != Int.MaxValue))
+    issued.toSeq
+  }
+  val program: Seq[Cycle] = schedule()
 }
 
 class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
@@ -823,31 +879,94 @@ private object RtInstanceMicrocode {
   val Mul = 1
   val Sub = 2
   case class Op(kind: Int, destination: Int, a: Int, b: Int)
-  val program: Seq[Op] = {
+  case class Cycle(add: Option[Op], mul: Option[Op])
+
+  // Give each intermediate a distinct register. This removes false WAW/WAR
+  // dependencies from the former four scratch destinations; the association
+  // of every dot product and determinant expression remains unchanged.
+  val (facts, valueCount) = {
     val ops = collection.mutable.ArrayBuffer[Op]()
+    var nextTemporary = 28
+    def temporary(): Int = {
+      val index = nextTemporary
+      nextTemporary += 1
+      index
+    }
+    def emit(kind: Int, destination: Int, a: Int, b: Int): Int = {
+      ops += Op(kind, destination, a, b)
+      destination
+    }
+    def mul(a: Int, b: Int): Int = emit(Mul, temporary(), a, b)
+    def add(a: Int, b: Int): Int = emit(Add, temporary(), a, b)
+    def sub(a: Int, b: Int): Int = emit(Sub, temporary(), a, b)
     for (row <- 0 until 3) {
       val matrix = 6 + row * 4
-      ops += Op(Mul, 24, matrix, 0)
-      ops += Op(Mul, 25, matrix + 1, 1)
-      ops += Op(Mul, 26, matrix + 2, 2)
-      ops += Op(Add, 27, 24, 25)
-      ops += Op(Add, 27, 27, 26)
-      ops += Op(Add, 18 + row, 27, matrix + 3)
-      ops += Op(Mul, 24, matrix, 3)
-      ops += Op(Mul, 25, matrix + 1, 4)
-      ops += Op(Mul, 26, matrix + 2, 5)
-      ops += Op(Add, 27, 24, 25)
-      ops += Op(Add, 21 + row, 27, 26)
+      val origin0 = mul(matrix, 0)
+      val origin1 = mul(matrix + 1, 1)
+      val origin2 = mul(matrix + 2, 2)
+      emit(Add, 18 + row, add(add(origin0, origin1), origin2), matrix + 3)
+      val direction0 = mul(matrix, 3)
+      val direction1 = mul(matrix + 1, 4)
+      val direction2 = mul(matrix + 2, 5)
+      emit(Add, 21 + row, add(direction0, direction1), direction2)
     }
     // Validate the affine transform's linear 3x3 determinant with the same
     // shared add/multiply datapath used by the transform itself.
-    ops ++= Seq(
-      Op(Mul, 24, 11, 16), Op(Mul, 25, 12, 15), Op(Sub, 24, 24, 25),
-      Op(Mul, 25, 7, 16), Op(Mul, 26, 8, 15), Op(Sub, 25, 25, 26),
-      Op(Mul, 26, 7, 12), Op(Mul, 27, 8, 11), Op(Sub, 26, 26, 27),
-      Op(Mul, 24, 6, 24), Op(Mul, 25, 10, 25), Op(Sub, 24, 24, 25),
-      Op(Mul, 25, 14, 26), Op(Add, 27, 24, 25))
-    ops.toSeq
+    val cross0 = sub(mul(11, 16), mul(12, 15))
+    val cross1 = sub(mul(7, 16), mul(8, 15))
+    val cross2 = sub(mul(7, 12), mul(8, 11))
+    emit(Add, 27, sub(mul(6, cross0), mul(10, cross1)), mul(14, cross2))
+    (ops.toSeq, nextTemporary)
+  }
+  require(facts.length == 47)
+  require(facts.map(_.destination).distinct.length == facts.length)
+  private val followers = facts.zipWithIndex.flatMap { case (operation, index) =>
+    Seq(operation.a -> index, operation.b -> index)
+  }.groupMap(_._1)(_._2)
+  private val priorityCache = scala.collection.mutable.Map.empty[Int, Int]
+  private def priority(index: Int): Int = priorityCache.getOrElseUpdate(index, {
+    val operation = facts(index)
+    val latency = if (operation.kind == Mul) RtFp32Pipeline.multiplyLatency
+      else RtFp32Pipeline.addLatency
+    val reciprocalTail = if (operation.destination >= 21 &&
+      operation.destination <= 23) RtFp32Reciprocal.latency + 1 else 0
+    latency + 1 + math.max(reciprocalTail,
+      followers.getOrElse(operation.destination, Seq.empty)
+        .map(priority).foldLeft(0)(math.max))
+  })
+
+  /** At elaboration, pack independent operations into one add and one multiply
+    * launch per cycle. The RTL still has exactly one of each FP datapath. */
+  val program: Seq[Cycle] = {
+    val readyAt = Array.fill(valueCount)(Int.MaxValue)
+    for (index <- 0 until 18) { readyAt(index) = 0 }
+    val pending = collection.mutable.ArrayBuffer.from(facts.indices)
+    val issued = collection.mutable.ArrayBuffer.empty[Cycle]
+    var cycleIndex = 0
+    while (pending.nonEmpty) {
+      require(cycleIndex < 256, "instance static schedule did not converge")
+      val available = pending.filter(index => {
+        val operation = facts(index)
+        readyAt(operation.a) <= cycleIndex && readyAt(operation.b) <= cycleIndex
+      }).toSeq
+      def select(multiply: Boolean): Option[Int] = available.filter(index =>
+        (facts(index).kind == Mul) == multiply)
+        .sortBy(index => (-priority(index), index)).headOption
+      val addIndex = select(false)
+      val mulIndex = select(true)
+      for (index <- Seq(addIndex, mulIndex).flatten) {
+        val operation = facts(index)
+        pending -= index
+        val latency = if (operation.kind == Mul) RtFp32Pipeline.multiplyLatency
+          else RtFp32Pipeline.addLatency
+        readyAt(operation.destination) = cycleIndex + latency + 1
+      }
+      issued += Cycle(addIndex.map(facts), mulIndex.map(facts))
+      cycleIndex += 1
+    }
+    require((18 to 23).forall(readyAt(_) != Int.MaxValue) &&
+      readyAt(27) != Int.MaxValue)
+    issued.toSeq
   }
 }
 
@@ -865,13 +984,14 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   private val delay = RegInit(0.U(math.max(1, log2Ceil(latency + 1)).W))
   private val heldOperand = Reg(new RtInstanceOperand(params))
   private val heldResult = Reg(new RtInstanceUnitResult(params))
-  private val values = Reg(Vec(28, UInt(32.W)))
-  private val valueReady = RegInit(VecInit(Seq.fill(28)(false.B)))
+  private val values = Reg(Vec(valueCount, UInt(32.W)))
+  private val valueReady = RegInit(VecInit(Seq.fill(valueCount)(false.B)))
   private val reciprocal = Reg(Vec(3, UInt(32.W)))
   private val returning = RegInit(false.B)
   private val pc = RegInit(0.U(math.max(1, log2Ceil(program.length)).W))
   private val reciprocalIssueAxis = RegInit(0.U(2.W))
   private val reciprocalCaptureAxis = RegInit(0.U(2.W))
+  private val reciprocalsComplete = RegInit(false.B)
 
   io.in.ready := state === idle
   io.out.valid := state === output
@@ -881,51 +1001,68 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   private def dword(data: UInt, byteOffset: Int): UInt =
     data(byteOffset * 8 + 63, byteOffset * 8)
 
-  private val operation = VecInit(program.map(_.kind.U))(pc)
-  private val destination = VecInit(program.map(_.destination.U(5.W)))(pc)
-  private val sourceA = VecInit(program.map(_.a.U(5.W)))(pc)
-  private val sourceB = VecInit(program.map(_.b.U(5.W)))(pc)
+  private val valueIndexWidth = math.max(1, log2Ceil(valueCount))
+  private val addValid = VecInit(program.map(_.add.isDefined.B))(pc)
+  private val mulValid = VecInit(program.map(_.mul.isDefined.B))(pc)
+  private val addSubtract = VecInit(program.map(_.add.exists(_.kind == Sub).B))(pc)
+  private val addDestination = VecInit(program.map(_.add.map(_.destination)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
+  private val addSourceA = VecInit(program.map(_.add.map(_.a)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
+  private val addSourceB = VecInit(program.map(_.add.map(_.b)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
+  private val mulDestination = VecInit(program.map(_.mul.map(_.destination)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
+  private val mulSourceA = VecInit(program.map(_.mul.map(_.a)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
+  private val mulSourceB = VecInit(program.map(_.mul.map(_.b)
+    .getOrElse(0).U(valueIndexWidth.W)))(pc)
   private val alu = Module(new RtFp32Dual)
-  alu.io.addA := values(sourceA)
-  alu.io.addB := values(sourceB)
-  alu.io.mulA := values(sourceA)
-  alu.io.mulB := values(sourceB)
-  alu.io.subtract := operation === Sub.U
-  // This microprogram reuses scratch destinations. Keep WAW ordering as well
-  // as RAW readiness; source operands are captured by the pipeline on launch.
-  private val destinationBusy = RegInit(VecInit(Seq.fill(28)(false.B)))
-  private val launch = state === execute && valueReady(sourceA) && valueReady(sourceB) &&
-    !destinationBusy(destination)
-  alu.io.addEnable := launch && operation =/= Mul.U
-  alu.io.mulEnable := launch && operation === Mul.U
-  private val addDestination = ShiftRegister(destination, RtFp32Pipeline.addLatency)
-  private val mulDestination = ShiftRegister(destination, RtFp32Pipeline.multiplyLatency)
+  alu.io.addA := values(addSourceA)
+  alu.io.addB := values(addSourceB)
+  alu.io.mulA := values(mulSourceA)
+  alu.io.mulB := values(mulSourceB)
+  alu.io.subtract := addSubtract
+  private val destinationBusy = RegInit(VecInit(Seq.fill(valueCount)(false.B)))
+  private val addSent = RegInit(false.B)
+  private val mulSent = RegInit(false.B)
+  private val launchAdd = state === execute && addValid && !addSent &&
+    valueReady(addSourceA) && valueReady(addSourceB) && !destinationBusy(addDestination)
+  private val launchMul = state === execute && mulValid && !mulSent &&
+    valueReady(mulSourceA) && valueReady(mulSourceB) && !destinationBusy(mulDestination)
+  alu.io.addEnable := launchAdd
+  alu.io.mulEnable := launchMul
+  private val addReturnDestination = ShiftRegister(addDestination, RtFp32Pipeline.addLatency)
+  private val mulReturnDestination = ShiftRegister(mulDestination, RtFp32Pipeline.multiplyLatency)
   when(alu.io.addValid) {
-    values(addDestination) := alu.io.addResult
-    valueReady(addDestination) := true.B
-    destinationBusy(addDestination) := false.B
+    values(addReturnDestination) := alu.io.addResult
+    valueReady(addReturnDestination) := true.B
+    destinationBusy(addReturnDestination) := false.B
   }
   when(alu.io.mulValid) {
-    values(mulDestination) := alu.io.mulResult
-    valueReady(mulDestination) := true.B
-    destinationBusy(mulDestination) := false.B
+    values(mulReturnDestination) := alu.io.mulResult
+    valueReady(mulReturnDestination) := true.B
+    destinationBusy(mulReturnDestination) := false.B
   }
 
-  // The RCP pipeline accepts x/y/z on consecutive cycles and returns them in
-  // order.  One Instance unit therefore retains one physical reciprocal
-  // datapath while reducing three serialized divider waits to one pipeline.
+  // Start each direction reciprocal as soon as that axis is available. The
+  // same one physical II=1 pipeline overlaps transform/determinant work rather
+  // than waiting for the entire scalar microprogram to drain first.
   private val reciprocalUnit = Module(new RtFp32Reciprocal)
-  reciprocalUnit.io.in.bits := values(21.U + reciprocalIssueAxis)
-  reciprocalUnit.io.in.valid := state === reciprocals &&
-    reciprocalIssueAxis < 3.U
-  reciprocalUnit.io.out.ready := state === reciprocals
+  private val reciprocalValueIndex = 21.U(valueIndexWidth.W) + reciprocalIssueAxis
+  reciprocalUnit.io.in.bits := values(reciprocalValueIndex)
+  private val reciprocalActive = state === execute || state === drain ||
+    state === reciprocals
+  reciprocalUnit.io.in.valid := reciprocalActive &&
+    reciprocalIssueAxis < 3.U && valueReady(reciprocalValueIndex)
+  reciprocalUnit.io.out.ready := reciprocalActive
   when(reciprocalUnit.io.in.fire) {
     reciprocalIssueAxis := reciprocalIssueAxis + 1.U
   }
   when(reciprocalUnit.io.out.fire) {
     reciprocal(reciprocalCaptureAxis) := reciprocalUnit.io.out.bits
     when(reciprocalCaptureAxis === 2.U) {
-      state := build
+      reciprocalsComplete := true.B
     }.otherwise {
       reciprocalCaptureAxis := reciprocalCaptureAxis + 1.U
     }
@@ -959,7 +1096,10 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     }.otherwise {
       val returnNow = RtStackControl.unpack(io.in.bits.stackControl).crossAs
       returning := returnNow
-      for (i <- 0 until 28) {
+      reciprocalIssueAxis := 0.U
+      reciprocalCaptureAxis := 0.U
+      reciprocalsComplete := false.B
+      for (i <- 0 until valueCount) {
         valueReady(i) := (i < 18).B
         destinationBusy(i) := false.B
       }
@@ -973,6 +1113,8 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
           word(io.in.bits.globalData, 0x50 + element * 4))
       }
       pc := 0.U
+      addSent := false.B
+      mulSent := false.B
       state := execute
     }
   }
@@ -980,18 +1122,28 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     when(delay === 0.U) { state := output }
       .otherwise { delay := delay - 1.U }
   }
-  when(launch) {
-    valueReady(destination) := false.B
-    destinationBusy(destination) := true.B
+  when(launchAdd) {
+    valueReady(addDestination) := false.B
+    destinationBusy(addDestination) := true.B
+    addSent := true.B
+  }
+  when(launchMul) {
+    valueReady(mulDestination) := false.B
+    destinationBusy(mulDestination) := true.B
+    mulSent := true.B
+  }
+  when(state === execute && (!addValid || addSent || launchAdd) &&
+      (!mulValid || mulSent || launchMul)) {
+    addSent := false.B
+    mulSent := false.B
     when(pc === (program.length - 1).U) {
       state := drain
     }.otherwise { pc := pc + 1.U }
   }
   when(state === drain && !destinationBusy.asUInt.orR) {
-      reciprocalIssueAxis := 0.U
-      reciprocalCaptureAxis := 0.U
-      state := reciprocals
+    state := Mux(reciprocalsComplete, build, reciprocals)
   }
+  when(state === reciprocals && reciprocalsComplete) { state := build }
 
   private val transformedOrigin = VecInit((0 until 3).map(axis => values(18 + axis)))
   private val transformedDirection = VecInit((0 until 3).map(axis => values(21 + axis)))

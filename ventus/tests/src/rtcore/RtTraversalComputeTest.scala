@@ -311,8 +311,8 @@ class RtTraversalComputeTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.in.bits.selectedFrontierEntry.poke("h82".U)
       submit(dut.io.in, dut.clock)
       val cycles = waitFor(dut.io.out.valid, dut.clock)
-      assert(cycles == 107,
-        s"dual-issued triangle should complete in 107 cycles, observed $cycles")
+      assert(cycles == 64,
+        s"dependency-scheduled triangle should complete in 64 cycles, observed $cycles")
 
       dut.io.out.bits.header.resultKind.expect(RtPrimitiveResultKind.OpaqueCommitValue.U)
       dut.io.out.bits.payload.hitTBits.expect(BigInt("3f7fffff", 16).U)
@@ -397,8 +397,8 @@ class RtTraversalComputeTest extends AnyFreeSpec with ChiselScalatestTester {
         dut.io.in.bits.selectedFrontierEntry.poke(2.U)
         submit(dut.io.in, dut.clock)
         val cycles = waitFor(dut.io.out.valid, dut.clock)
-        assert(cycles == 107,
-          s"dual-issued triangle should complete in 107 cycles, observed $cycles")
+        assert(cycles == 64,
+          s"dependency-scheduled triangle should complete in 64 cycles, observed $cycles")
         dut.io.out.bits.header.resultKind.expect(expectedKind.U)
         dut.io.out.ready.poke(true.B)
         dut.clock.step()
@@ -496,11 +496,13 @@ class RtTraversalComputeTest extends AnyFreeSpec with ChiselScalatestTester {
       instance = word(instance, 0x10, BigInt(9))
       instance = word(instance, 0x14, BigInt(0))
       instance = word(instance, 0x18, BigInt(5))
-      val identity = Seq(
-        1.0f, 0.0f, 0.0f, 0.0f,
-        0.0f, 1.0f, 0.0f, 0.0f,
-        0.0f, 0.0f, 1.0f, 0.0f)
-      identity.zipWithIndex.foreach { case (value, element) =>
+      // Non-diagonal rows exercise independent multiply/add launches without
+      // relying on the identity matrix's many zero-valued terms.
+      val transform = Seq(
+        2.0f, 1.0f, 0.0f, 1.0f,
+        0.0f, 4.0f, 1.0f, 2.0f,
+        1.0f, 0.0f, 8.0f, 3.0f)
+      transform.zipWithIndex.foreach { case (value, element) =>
         instance = word(instance, 0x50 + element * 4, fp(value))
       }
 
@@ -522,13 +524,13 @@ class RtTraversalComputeTest extends AnyFreeSpec with ChiselScalatestTester {
       waitFor(dut.io.out.valid, dut.clock)
 
       dut.io.out.bits.header.resultKind.expect(RtInstanceResultKind.EnterBlasValue.U)
-      dut.io.out.bits.payload.objectOrigin(0).expect(fp(1.0f).U)
-      dut.io.out.bits.payload.objectOrigin(1).expect(fp(2.0f).U)
-      dut.io.out.bits.payload.objectOrigin(2).expect(fp(3.0f).U)
-      dut.io.out.bits.payload.objectDirection(2).expect(fp(4.0f).U)
-      dut.io.out.bits.payload.objectInverse(0).expect(BigInt("3f7fffff", 16).U)
-      dut.io.out.bits.payload.objectInverse(1).expect(BigInt("3effffff", 16).U)
-      dut.io.out.bits.payload.objectInverse(2).expect(BigInt("3e7fffff", 16).U)
+      dut.io.out.bits.payload.objectOrigin(0).expect(fp(5.0f).U)
+      dut.io.out.bits.payload.objectOrigin(1).expect(fp(13.0f).U)
+      dut.io.out.bits.payload.objectOrigin(2).expect(fp(28.0f).U)
+      dut.io.out.bits.payload.objectDirection(0).expect(fp(4.0f).U)
+      dut.io.out.bits.payload.objectDirection(1).expect(fp(12.0f).U)
+      dut.io.out.bits.payload.objectDirection(2).expect(fp(33.0f).U)
+      dut.io.out.bits.payload.objectInverse(0).expect(BigInt("3e7fffff", 16).U)
       dut.io.out.bits.payload.blasRootEntry.expect(((BigInt(1) << 34) | 0x81).U)
       dut.io.out.bits.payload.instanceMetadataRef.expect("h90000080".U)
     }

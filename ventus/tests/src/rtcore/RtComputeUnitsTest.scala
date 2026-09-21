@@ -183,8 +183,8 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
       }
       assert(dut.io.out.valid.peek().litToBoolean,
         "functional primitive did not finish within 300 cycles")
-      assert(cycles == 107,
-        s"dual-issued primitive with four-stage FADD should complete in 107 cycles, observed $cycles")
+      assert(cycles == 64,
+        s"dependency-scheduled primitive should complete in 64 cycles, observed $cycles")
       dut.io.out.bits.header.resultKind.expect(
         RtPrimitiveResultKind.AnyHitBoundaryValue.U)
       dut.io.out.bits.payload.hitTBits.expect(BigInt("409fffff", 16).U)
@@ -250,9 +250,37 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
       }
       assert(dut.io.out.valid.peek().litToBoolean,
         "functional instance did not finish within 300 cycles")
-      assert(cycles == 170,
-        s"pipelined instance with four-stage FADD should complete in 170 cycles, observed $cycles")
+      assert(cycles == 45,
+        s"dependency-scheduled instance should complete in 45 cycles, observed $cycles")
       dut.io.out.bits.header.resultKind.expect(RtInstanceResultKind.EnterBlasValue.U)
+      dut.io.out.bits.faultFacts.expect(0.U)
+      // The next request starts only after output fire; no result or ready bit
+      // from the preceding schedule may leak into its independent return run.
+      dut.io.in.ready.expect(false.B)
+      dut.io.out.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.out.ready.poke(false.B)
+      var returnInstance = instance
+      identity.zipWithIndex.foreach { case (value, element) =>
+        returnInstance = word(returnInstance, 0x20 + element * 4, fp(value))
+      }
+      dut.io.in.bits.globalData.poke(returnInstance.U)
+      dut.io.in.bits.stackControl.poke(((1 << 6) | (1 << 9)).U)
+      dut.io.in.bits.selectedFrontierEntry.poke(((BigInt(3) << 32) | 0x103).U)
+      dut.io.in.bits.requestControlIndex.poke(4.U)
+      dut.io.in.valid.poke(true.B)
+      dut.io.in.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.in.valid.poke(false.B)
+      cycles = 0
+      while (!dut.io.out.valid.peek().litToBoolean && cycles < 300) {
+        dut.clock.step()
+        cycles += 1
+      }
+      assert(cycles == 45,
+        s"reused instance datapath should complete in 45 cycles, observed $cycles")
+      dut.io.out.bits.header.requestControlIndex.expect(4.U)
+      dut.io.out.bits.header.resultKind.expect(RtInstanceResultKind.ReturnTlasValue.U)
       dut.io.out.bits.faultFacts.expect(0.U)
     }
   }
