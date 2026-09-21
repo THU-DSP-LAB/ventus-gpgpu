@@ -288,7 +288,7 @@ class pipe() extends Module{
     val rtOperationEligible = Mux(ctrl.rt_cmd === RtDecodeCmd.Traverse,
       rtTraverseEligible,
       Mux(ctrl.rt_cmd === RtDecodeCmd.Release, rtReleaseEligible, true.B))
-    val rtBlocked = ctrl.rt_cmd =/= RtDecodeCmd.None &&
+    val rtBlocked = ibuffer.io.out(i).valid && ctrl.rt_cmd =/= RtDecodeCmd.None &&
       (rtIssuePipelineReserved || !rtOperationEligible)
     ibuffer2issue.io.in(i).bits:=ibuffer.io.out(i).bits
     ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid &
