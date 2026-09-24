@@ -5,7 +5,7 @@ import chiseltest._
 import org.scalatest.freespec.AnyFreeSpec
 
 class RtRcpPipelineStressTest extends AnyFreeSpec with ChiselScalatestTester {
-  // Independent integer evaluation of the established Spike/ADR-0016 contract.
+  // Independent integer evaluation of the established Spike/ADR-0023 contract.
   private def reference(input: BigInt): BigInt = {
     val sign = input & BigInt("80000000", 16)
     val magnitude = input & BigInt("7fffffff", 16)

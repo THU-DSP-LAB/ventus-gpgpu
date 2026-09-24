@@ -137,7 +137,7 @@ object RtFp32Reciprocal {
 /** FP32-only reciprocal structural adaptation of the supplied UNFU pipeline.
   *
   * Seven cycles, II=1 without stalls. Preserve the independently generated RT
-  * LUT and all ADR-0016 numeric results, including nonzero subnormal normalization,
+  * LUT and all ADR-0023 numeric results, including nonzero subnormal normalization,
   * signed FP32_MAX saturation, signed infinity-to-zero and canonical NaN.
   * UNFU's FTZ/bias/LUT choices are deliberately not imported. The three small
   * multipliers use the existing Fudian implementation, not a second SFU library.
