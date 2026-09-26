@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Cat, Decoupled, MuxLookup, PopCount}
+import chisel3.util.{Cat, Decoupled, MuxLookup, PopCount, Valid}
 
 /** Live V5 execution loop with one logical memory request/response channel.
   *
@@ -43,6 +43,7 @@ class RtProductionCore(
 
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
+    val releaseCommit = Valid(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
     val traverseIssueEligible = Output(UInt(params.warpCount.W))
@@ -75,6 +76,7 @@ class RtProductionCore(
   io.releaseIssueEligible := frontend.io.releaseIssueEligible
   io.traverseWriteback <> frontend.io.traverseWriteback
   io.releaseCompletion <> frontend.io.releaseCompletion
+  io.releaseCommit := frontend.io.releaseCommit
   frontend.io.completion <> commit.io.completion
   frontend.io.resumeRequest <> resume.io.request
 

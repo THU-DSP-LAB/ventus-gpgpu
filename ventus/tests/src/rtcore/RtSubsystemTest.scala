@@ -53,6 +53,10 @@ class RtSubsystemEquivalenceHarness extends Module {
   equalOutput(candidate.io.memoryProtocolFault, oldMemory.io.protocolFault)
   equalOutput(candidate.io.vectorWriteback, oldAdapter.io.vectorWriteback)
   equalOutput(candidate.io.releaseRetire, oldAdapter.io.releaseRetire)
+  assert(candidate.io.releaseCommit.valid === oldCore.io.releaseCommit.valid)
+  when(candidate.io.releaseCommit.valid) {
+    assert(candidate.io.releaseCommit.bits.asUInt === oldCore.io.releaseCommit.bits.asUInt)
+  }
   equalOutput(candidate.io.faultToWarp, oldAdapter.io.faultToWarp)
   assert(candidate.io.in.ready === oldAdapter.io.in.ready)
   assert(candidate.io.memoryResponse.ready === oldMemory.io.backendResponse.ready)

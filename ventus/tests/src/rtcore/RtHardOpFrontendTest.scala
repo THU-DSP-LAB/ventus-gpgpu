@@ -5,7 +5,7 @@
 package play.rtcore
 
 import chisel3._
-import chisel3.util.Decoupled
+import chisel3.util.{Decoupled, Valid}
 import chiseltest._
 import org.scalatest.freespec.AnyFreeSpec
 import rtcore._
@@ -28,6 +28,7 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
     val completion = Flipped(Decoupled(new RtLaneCompletion(params)))
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
+    val releaseCommit = Valid(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resumeRequest = Decoupled(new RtResumeRequest(params))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
@@ -60,6 +61,7 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   frontend.io.completion <> io.completion
   io.traverseWriteback <> frontend.io.traverseWriteback
   io.releaseCompletion <> frontend.io.releaseCompletion
+  io.releaseCommit := frontend.io.releaseCommit
   io.protocolFault <> frontend.io.protocolFault
   io.resumeRequest <> frontend.io.resumeRequest
   io.resident := frontend.io.resident
@@ -228,12 +230,18 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.issueHeader.bits.issuePc.poke("h88".U)
       dut.io.issueHeader.bits.activeLaneMask.poke("h05".U)
       dut.io.issueHeader.ready.expect(false.B)
+      dut.io.releaseCommit.valid.expect(true.B)
+      dut.io.releaseCommit.bits.hardwareWarpId.expect(0.U)
+      dut.io.releaseCommit.bits.issuePc.expect("h84".U)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
       dut.clock.step()
+      dut.io.releaseCommit.valid.expect(false.B)
       dut.io.releaseCompletion.valid.expect(true.B)
       dut.io.releaseCompletion.bits.issuePc.expect("h84".U)
       dut.io.resident(0).state.expect(RtResidentState.Unbound)
       dut.clock.step(2)
       dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.releaseCommit.valid.expect(false.B)
       dut.io.resident(0).state.expect(RtResidentState.Unbound)
 
       // Post-commit notification backpressure cannot delay fresh admission.
@@ -267,6 +275,7 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       sendHeader(dut, RtHardOp.Release, mask = 0x01, destination = 0, pc = 0x94)
       sendBeat(dut, RtIssueAddressKind.Pds, 0x01,
         Seq(0x8004, 0, 0, 0).map(BigInt(_)))
+      dut.io.releaseCommit.valid.expect(false.B)
       dut.clock.step()
 
       dut.io.protocolFault.valid.expect(true.B)

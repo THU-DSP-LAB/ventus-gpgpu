@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, Enum, PopCount, PriorityEncoder, UIntToOH}
+import chisel3.util.{Decoupled, Enum, PopCount, PriorityEncoder, UIntToOH, Valid}
 
 /** Reassembles the accepted dual-source V5 carrier and owns warp admission.
   *
@@ -39,6 +39,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     val completion = Flipped(Decoupled(new RtLaneCompletion(params)))
     val traverseWriteback = Decoupled(new RtTraverseWriteback(params))
     val releaseCompletion = Decoupled(new RtReleaseCompletion(params))
+    val releaseCommit = Valid(new RtReleaseCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
     val resident = Output(Vec(params.warpCount, new RtResidentWarpRecord(params)))
     val traverseIssueEligible = Output(UInt(params.warpCount.W))
@@ -75,6 +76,10 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   io.traverseWriteback.bits := writebackBits
   io.releaseCompletion.valid := releaseValid
   io.releaseCompletion.bits := releaseBits
+  // Pulse on validate+unbind, independent of the notification queue/consumer.
+  io.releaseCommit.valid := false.B
+  io.releaseCommit.bits.hardwareWarpId := header.hardwareWarpId
+  io.releaseCommit.bits.issuePc := header.issuePc
   io.protocolFault.valid := faultValid
   io.protocolFault.bits := faultBits
   io.resumeRequest.valid := false.B
@@ -393,6 +398,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     when(releasePdsMatches && record.state === RtResidentState.TerminalResident &&
       !record.currentTraverseValid && header.activeLaneMask === record.originalBoundMask) {
       residents(header.hardwareWarpId) := zeroResident
+      io.releaseCommit.valid := true.B
       releaseValid := true.B
       releaseBits.hardwareWarpId := header.hardwareWarpId
       releaseBits.issuePc := header.issuePc

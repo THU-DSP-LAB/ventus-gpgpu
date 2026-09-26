@@ -5,7 +5,7 @@
 package pipeline
 
 import chisel3._
-import chisel3.util.Decoupled
+import chisel3.util.{Decoupled, Valid}
 import rtcore._
 import top.parameters._
 
@@ -27,6 +27,7 @@ class RtSubsystem(
     val in = Flipped(Decoupled(new vExeData))
     val vectorWriteback = Decoupled(new WriteVecCtrl)
     val releaseRetire = Decoupled(new RtReleaseCompletion(params))
+    val releaseCommit = Valid(new RtReleaseCompletion(params))
     val faultToWarp = Decoupled(new RtProtocolFault(params.widths))
     val packetTransferComplete = Output(Bool())
     val traverseIssueEligible = Output(UInt(params.warpCount.W))
@@ -47,6 +48,7 @@ class RtSubsystem(
   adapter.io.in <> io.in
   io.vectorWriteback <> adapter.io.vectorWriteback
   io.releaseRetire <> adapter.io.releaseRetire
+  io.releaseCommit := core.io.releaseCommit
   io.faultToWarp <> adapter.io.faultToWarp
   io.packetTransferComplete := adapter.io.packetTransferComplete
   core.io.issueHeader <> adapter.io.issueHeader

@@ -280,6 +280,13 @@ class pipe() extends Module{
   // admissions that cannot currently reserve a whole mask.
   val rtIssuePipelineReserved = RegInit(false.B)
   val rtInstructionIssued = WireInit(false.B)
+  // Unlike traverse, release has no destination RAW dependency. Keep younger
+  // same-warp instructions in ibuffer until the resident unbind commits, so a
+  // private/PDS store cannot pass the independently buffered RT packetizer.
+  val rtReleaseOrder = Module(new RtReleaseOrderGuard(rtElaborationProfile.core))
+  rtReleaseOrder.io.issued.valid := false.B
+  rtReleaseOrder.io.issued.bits := 0.U
+  rtReleaseOrder.io.committed := rtSubsystem.io.releaseCommit
 
   for (i <- 0 until num_warp) {
     val ctrl = ibuffer.io.out(i).bits
@@ -288,17 +295,22 @@ class pipe() extends Module{
     val rtOperationEligible = Mux(ctrl.rt_cmd === RtDecodeCmd.Traverse,
       rtTraverseEligible,
       Mux(ctrl.rt_cmd === RtDecodeCmd.Release, rtReleaseEligible, true.B))
-    val rtBlocked = ibuffer.io.out(i).valid && ctrl.rt_cmd =/= RtDecodeCmd.None &&
-      (rtIssuePipelineReserved || !rtOperationEligible)
+    val rtBlocked = rtReleaseOrder.io.blocked(i) ||
+      (ibuffer.io.out(i).valid && ctrl.rt_cmd =/= RtDecodeCmd.None &&
+        (rtIssuePipelineReserved || !rtOperationEligible))
     ibuffer2issue.io.in(i).bits:=ibuffer.io.out(i).bits
     ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid &
       warp_sche.io.warp_ready(i) & !rtBlocked
     ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready &
       warp_sche.io.warp_ready(i) & !rtBlocked
-    if(SINGLE_INST) {ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid & !scoreb(i).delay
-      ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready & !scoreb(i).delay}
+    if(SINGLE_INST) {ibuffer2issue.io.in(i).valid:=ibuffer.io.out(i).valid & !scoreb(i).delay & !rtBlocked
+      ibuffer.io.out(i).ready:=ibuffer2issue.io.in(i).ready & !scoreb(i).delay & !rtBlocked}
     when(ibuffer2issue.io.in(i).fire && ctrl.rt_cmd =/= RtDecodeCmd.None) {
       rtInstructionIssued := true.B
+      when(ctrl.rt_cmd === RtDecodeCmd.Release) {
+        rtReleaseOrder.io.issued.valid := true.B
+        rtReleaseOrder.io.issued.bits := i.U
+      }
     }
     /*ibuffer_ready(i):=Mux(ctrl.sfu,sfu.io.in.ready,
       Mux(ctrl.fp,fpu.io.in.ready,
