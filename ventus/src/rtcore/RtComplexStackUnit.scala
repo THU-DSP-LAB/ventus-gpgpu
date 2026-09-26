@@ -191,7 +191,10 @@ class RtComplexStackUnit(
     val oldOrdinaryCount = Mux(oldStack.crossAs,
       oldStack.stackCount - 1.U, oldStack.stackCount)
     val rootKeep = Mux(oldStack.crossAs, 3.U, 4.U)
-    val nonRootKeep = Mux(oldStack.crossAs, 2.U, 3.U)
+    // The parent cursor reconstructs the remaining sibling subtrees. Keeping
+    // resident siblings beneath that cursor would visit those subtrees twice.
+    // Discard ordinary resident work and use the lost-state parent walk instead.
+    val nonRootKeep = 0.U
     val keepLimit = Mux(result.recoveryFacts.root, rootKeep, nonRootKeep)
     val keepOrdinary = Mux(oldOrdinaryCount > keepLimit, keepLimit, oldOrdinaryCount)
 

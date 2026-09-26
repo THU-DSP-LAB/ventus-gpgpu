@@ -375,6 +375,71 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  for (crossAs <- Seq(false, true)) {
+    s"non-root overflow preserves pending work exactly once crossAs=$crossAs" in {
+      test(new RtComplexStackTypedHarness(params)) { dut =>
+        initialize(dut)
+        // Parent P has current subtree C followed by three pending siblings.
+        // C itself has four children. Expand the actual output frontier against
+        // this independent tiny tree: all seven remaining leaves must occur once.
+        val parent = BigInt(0x81)
+        val current = BigInt(0x101)
+        val children = (0 until 4).map(i => BigInt(0x202 + i * 0x80))
+        val siblings = (0 until 3).map(i => BigInt(0x501 + i * 0x80))
+        val returnEntry = frontier(BigInt(0x83),
+          kind = RtFrontierEntryKind.CrossAsReturnValue)
+        val old = siblings.zipWithIndex.map { case (ref, i) =>
+          (5 - i) -> frontier(ref, domain = crossAs)
+        }.toMap ++ (if (crossAs) Map(2 -> returnEntry) else Map.empty[Int, BigInt])
+        val bits = dut.io.nodeResult.bits
+        bits.header.resultKind.poke(RtNodeResultKind.MultiChildValue.U)
+        pokeContext(bits.context,
+          stack(old.size, top = 5, crossAs = crossAs, currentValid = true),
+          frontier(current, domain = crossAs))
+        bits.frontierSnapshot.poke(frontierLine(old).U)
+        bits.recoveryFacts.parentNodeRef.poke(parent.U)
+        bits.recoveryFacts.parentChildAnchor.poke(0.U)
+        bits.recoveryFacts.root.poke(false.B)
+        bits.recoveryFacts.metadataValid.poke(true.B)
+        bits.payload.childCount.poke(4.U)
+        bits.payload.childValidMask.poke(15.U)
+        children.zipWithIndex.foreach { case (ref, i) =>
+          bits.payload.child(i).childRef.poke(ref.U)
+          bits.payload.child(i).childKind.poke(RtTarget.Primitive)
+          bits.payload.child(i).domain.poke(crossAs.B)
+          bits.payload.child(i).childSlot.poke(i.U)
+        }
+        dut.io.nodeResult.valid.poke(true.B)
+        dut.clock.step()
+        dut.io.nodeResult.valid.poke(false.B)
+        waitForOffer(dut)
+        val control = dut.io.offer.bits.header.stackControlNext.peek().litValue
+        val count = (control & 7).toInt
+        val top = ((control >> 3) & 7).toInt
+        val entries = (0 until count).map(i => outputEntry(dut, (top + 6 - i) % 6))
+        val leaves = entries.flatMap { entry =>
+          val kind = ((entry >> 32) & 3).toInt
+          val ref = entry & BigInt("ffffffff", 16)
+          val anchor = ((entry >> 35) & 3).toInt
+          kind match {
+            case RtFrontierEntryKind.DirectValue => Seq(ref)
+            case RtFrontierEntryKind.SameNodeReplayValue =>
+              assert(ref == current)
+              children.drop(anchor + 1)
+            case RtFrontierEntryKind.ParentResumeValue =>
+              assert(ref == parent)
+              (Seq(current) ++ siblings).drop(anchor + 1)
+            case RtFrontierEntryKind.CrossAsReturnValue => Seq.empty[BigInt]
+          }
+        }
+        assert(leaves == children ++ siblings,
+          s"pending work omitted or replayed twice: $leaves")
+        assert(entries.count(_ == returnEntry) == (if (crossAs) 1 else 0))
+        assert(control.testBit(if (crossAs) 8 else 7), "discarded frontier must mark lost")
+      }
+    }
+  }
+
   "instance enter installs BLAS root above a protected TLAS return" in {
     test(new RtComplexStackTypedHarness(params)) { dut =>
       initialize(dut)

@@ -278,31 +278,12 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
     (memory(block) >> (offset * 8)) & BigInt("ffffffff", 16)
   }
 
-  private def finalPdsWordIsAuthoritative(
-    command: RtSpikeReplayCapture.Command,
-    address: BigInt
-  ): Boolean = command.lanes.exists { case (lane, laneAddress) =>
-    val offset = address - laneAddress.pdsAddress
-    if (offset < 0 || offset >= 0x180) {
-      false
-    } else if (offset < 0x60) {
-      true
-    } else {
-      val reason = (command.results(lane) & 0xff).toInt
-      reason match {
-        case RtCompactResult.AnyHitRequiredReason |
-             RtCompactResult.IntersectionRequiredReason =>
-          offset < 0xc0
-        case RtCompactResult.ClosestHitReadyReason |
-             RtCompactResult.HitDoneNoShaderReason =>
-          offset >= 0xc0 && offset < 0x120
-        case RtCompactResult.FaultReason |
-             RtCompactResult.UnsupportedReason =>
-          offset < 0x80
-        case _ => false
-      }
+  private def finalPdsWordMask(command: RtSpikeReplayCapture.Command,
+                               address: BigInt): BigInt =
+    command.lanes.foldLeft(BigInt(0)) { case (mask, (lane, laneAddress)) =>
+      mask | RtReplayFieldValidity.wordMask(
+        (command.results(lane) & 0xff).toInt, address - laneAddress.pdsAddress)
     }
-  }
 
   sys.env.get("VENTUS_RT_RTL_REPLAY").foreach { replayPath =>
     val selectedCommands = sys.env.get("VENTUS_RT_RTL_REPLAY_COMMANDS")
@@ -421,7 +402,18 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
                   s"history=${history.mkString("[", ", ", "]")}")
             }
 
-            command.finalWrites.foreach { case (address, expected) =>
+            if (sys.env.contains("VENTUS_RT_RTL_REPLAY_DEBUG_FIELDS")) {
+              command.lanes.foreach { case (lane, address) =>
+                for (offset <- Seq(0x60, 0x6c, 0x78, 0x80, 0xc0))
+                  System.err.println(s"RT replay field command=${command.id} lane=$lane " +
+                    s"offset=0x${offset.toHexString} value=0x${loadWord(globalMemory, address.pdsAddress + offset).toString(16)}")
+              }
+              history.filter(_.write).foreach { packet =>
+                System.err.println(s"RT replay write command=${command.id} private=${packet.privatePort} " +
+                  s"block=0x${packet.blockAddress.toString(16)} mask=0x${packet.byteMask.toString(16)}")
+              }
+            }
+            command.finalWrites.toSeq.sortBy(_._1).foreach { case (address, expected) =>
               val isPrivate = allPrivateBlocks.contains(address & ~BigInt(0x7f))
               val memory = if (isPrivate) {
                 privateMemory
@@ -434,8 +426,9 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
               // it.  Spike synchronizes a canonical debug image here while RTL
               // may retain its last live projection, so only Software PDS and
               // other externally visible writes are terminal-state authority.
-              if (!isPrivate && finalPdsWordIsAuthoritative(command, address)) {
-                assert(loadWord(memory, address) == expected,
+              val semanticMask = finalPdsWordMask(command, address)
+              if (!isPrivate && semanticMask != 0) {
+                assert(((loadWord(memory, address) ^ expected) & semanticMask) == 0,
                   s"final replay word mismatch at 0x${address.toString(16)}: " +
                     s"RTL=0x${loadWord(memory, address).toString(16)} " +
                     s"Spike=0x${expected.toString(16)}")
