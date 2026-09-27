@@ -533,6 +533,113 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  "cross-AS reload rejects the wrong owner and reports an auxiliary access fault" in {
+    test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
+      initialize(dut)
+      val owner = 3
+      val pdsAddress = BigInt("2000", 16)
+      val activeInstance = BigInt("80000100", 16)
+      val reservation = dut.io.instanceReservation
+      val status = dut.io.instanceStatus(0)
+      reservation.bits.slotIndex.poke(0.U)
+      reservation.bits.ownerRequestIndex.poke(owner.U)
+      reservation.bits.context.stackControl.poke(((1 << 6) | (1 << 9)).U)
+      reservation.bits.context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+      reservation.bits.context.pdsAddress.poke(pdsAddress.U)
+      reservation.valid.poke(true.B)
+      status.state.poke(RtOperationSlotState.ReservedCollecting)
+      status.ownerRequestIndex.poke(owner.U)
+      status.privateRequiredMask.poke("hf".U)
+      status.privateIssuedMask.poke("hf".U)
+      status.globalRequiredMask.poke("hf".U)
+      dut.clock.step()
+      reservation.valid.poke(false.B)
+
+      val response = dut.io.memoryResponse
+      var privateData = BigInt(RtFrontierEntryKind.CrossAsReturnValue) << 32
+      privateData |= BigInt("103", 16)
+      privateData |= activeInstance << (0x70 * 8)
+      response.bits.data.poke(privateData.U)
+      response.bits.accessFault.poke(false.B)
+      response.bits.isWriteAck.poke(false.B)
+      response.bits.fragmentValid.poke("hf".U)
+      response.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      response.bits.operandRole.poke(RtMemOperandRole.RayState)
+      response.bits.ownerRequestIndex.poke(owner.U)
+      response.bits.destinationIndex.poke(0.U)
+      response.valid.poke(true.B)
+      acceptResponse(dut)
+      response.valid.poke(false.B)
+      status.privateReceivedMask.poke("hf".U)
+      dut.clock.step()
+
+      def waitForRequest(address: BigInt, role: UInt): Unit = {
+        var cycles = 0
+        while (!dut.io.memoryRequest.valid.peek().litToBoolean && cycles < 16) {
+          dut.clock.step()
+          cycles += 1
+        }
+        assert(cycles < 16, s"request 0x${address.toString(16)} did not appear")
+        dut.io.memoryRequest.bits.blockAddress.expect(address.U)
+        dut.io.memoryRequest.bits.operandRole.expect(role)
+        dut.io.instanceOperand.valid.expect(false.B)
+      }
+      def acceptRequest(): Unit = {
+        dut.io.memoryRequest.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.memoryRequest.ready.poke(false.B)
+      }
+      def present(ownerValue: Int, role: UInt, fault: Boolean): Unit = {
+        response.bits.data.poke(0.U)
+        response.bits.accessFault.poke(fault.B)
+        response.bits.operandRole.poke(role)
+        response.bits.ownerRequestIndex.poke(ownerValue.U)
+        response.valid.poke(true.B)
+        var cycles = 0
+        while (!response.ready.peek().litToBoolean && cycles < 8) {
+          dut.clock.step()
+          cycles += 1
+        }
+        assert(cycles < 8, "cross-AS response did not reach its registered commit stage")
+        dut.clock.step()
+        response.valid.poke(false.B)
+      }
+
+      waitForRequest(activeInstance, RtMemOperandRole.Scene)
+      acceptRequest()
+      status.globalIssuedMask.poke("hf".U)
+      present(owner, RtMemOperandRole.Scene, fault = false)
+      dut.io.instanceProgress.valid.expect(false.B)
+
+      waitForRequest(pdsAddress, RtMemOperandRole.Auxiliary)
+      for (_ <- 0 until 4) {
+        dut.io.memoryRequest.valid.expect(true.B)
+        dut.io.instanceProgress.valid.expect(false.B)
+        dut.io.instanceOperand.valid.expect(false.B)
+        dut.clock.step()
+      }
+      acceptRequest()
+
+      // A response carrying a different request owner cannot mutate the
+      // staged PDS prefix or release the operation slot.
+      present(owner + 1, RtMemOperandRole.Auxiliary, fault = false)
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.protocolFault.bits.cause.expect("h07".U)
+      dut.io.instanceProgress.valid.expect(false.B)
+      dut.io.instanceOperand.valid.expect(false.B)
+      dut.clock.step()
+
+      // The matching transaction fault closes the wait as a fault. It is not
+      // converted into an empty/miss operand and never reaches InstanceUnit.
+      present(owner, RtMemOperandRole.Auxiliary, fault = true)
+      dut.io.instanceProgress.valid.expect(true.B)
+      dut.io.instanceProgress.bits.update.accessFault.expect(true.B)
+      dut.io.instanceProgress.bits.update.faultClass.expect("h04".U)
+      dut.io.instanceProgress.bits.update.globalReceivedMask.expect("hf".U)
+      dut.io.instanceOperand.valid.expect(false.B)
+    }
+  }
+
   "four target ingress descriptors enqueue together and drain without owner loss" in {
     test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
       initialize(dut)

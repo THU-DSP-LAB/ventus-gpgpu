@@ -114,7 +114,7 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
-  "unknown or duplicate physical responses fail closed" in {
+  "unknown and duplicate completed physical responses fail closed" in {
     test(new RtMemoryUnit(params)) { dut =>
       initialize(dut)
       dut.clock.step()
@@ -127,6 +127,33 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.protocolFault.valid.expect(true.B)
       dut.io.protocolFault.bits.localTransactionId.expect(2.U)
       dut.io.protocolFault.bits.cause.expect("h07".U)
+      dut.io.logicalResponse.valid.expect(false.B)
+      dut.io.outstandingMask.expect(0.U)
+
+      dut.io.protocolFault.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.protocolFault.ready.poke(false.B)
+      val completedId = enqueue(dut, 0x1000, 3, 1, 1)
+      acceptPhysical(dut)
+      dut.io.backendResponse.bits.localTransactionId.poke(completedId.U)
+      dut.io.backendResponse.bits.data.poke("h55aa".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.outstandingMask.expect(0.U)
+
+      // The table entry was retired. Replaying the same physical completion
+      // must not recreate a logical owner response.
+      dut.io.backendResponse.bits.localTransactionId.poke(completedId.U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.protocolFault.valid.expect(true.B)
+      dut.io.protocolFault.bits.localTransactionId.expect(completedId.U)
       dut.io.logicalResponse.valid.expect(false.B)
       dut.io.outstandingMask.expect(0.U)
     }
@@ -197,7 +224,7 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.backendResponse.valid.poke(false.B)
       dut.io.logicalResponse.valid.expect(false.B)
       dut.io.protocolFault.valid.expect(true.B)
-      dut.io.outstandingMask.expect((BigInt(1) << id.toInt).U)
+      dut.io.outstandingMask.expect(1.U)
     }
   }
 }

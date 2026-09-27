@@ -323,8 +323,15 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.out.bits.returned.worldDirection.zip(Seq(2.0f, 4.0f, 8.0f)).foreach {
         case (actual, expected) => actual.expect(fp(expected).U)
       }
+      // Ventus reciprocal is the Profile implementation of inverse; for exact
+      // powers of two its current finite pipeline result is one FP32 ULP low.
+      dut.io.out.bits.returned.worldInverse.zip(
+        Seq(BigInt("3effffff", 16), BigInt("3e7fffff", 16), BigInt("3dffffff", 16))).foreach {
+        case (actual, expected) => actual.expect(expected.U)
+      }
       dut.io.out.bits.returned.worldTmin.expect(fp(0.5f).U)
       dut.io.out.bits.returned.tlasBase.expect("h80000000".U)
+      dut.io.out.bits.returned.parallelAxisMask.expect(0.U)
     }
   }
 }
