@@ -278,6 +278,46 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
     (memory(block) >> (offset * 8)) & BigInt("ffffffff", 16)
   }
 
+  private def capturedWord(command: RtSpikeReplayCapture.Command,
+                           address: BigInt): BigInt = {
+    val block = address & ~BigInt(0x7f)
+    val offset = (address - block).toInt
+    (command.initialBlocks(block) >> (offset * 8)) & BigInt("ffffffff", 16)
+  }
+
+  /** Execute the public RT_RELEASE handshake after a terminal replay.  Keeping
+    * completion backpressured for one cycle makes validate+unbind and the
+    * later notification independently observable in the evidence log. */
+  private def releaseResident(
+    dut: RtProductionCore,
+    command: RtSpikeReplayCapture.Command
+  ): Unit = {
+    dut.io.releaseCompletion.ready.poke(false.B)
+    dut.io.issueHeader.bits.operation.poke(RtHardOp.Release)
+    dut.io.issueHeader.bits.hardwareWarpId.poke(command.hardwareWarpId.U)
+    dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+    dut.io.issueHeader.bits.issuePc.poke("h20c".U)
+    dut.io.issueHeader.bits.activeLaneMask.poke(command.issueMask.U)
+    dut.io.issueHeader.valid.poke(true.B)
+    dut.io.issueHeader.ready.expect(true.B)
+    dut.clock.step()
+    dut.io.issueHeader.valid.poke(false.B)
+    sendAddressBeats(dut, command, RtIssueAddressKind.Pds, _.pdsAddress)
+
+    dut.io.releaseCommit.valid.expect(true.B)
+    dut.io.releaseCommit.bits.hardwareWarpId.expect(command.hardwareWarpId.U)
+    dut.io.resident(command.hardwareWarpId.toInt).state
+      .expect(RtResidentState.TerminalResident)
+    dut.clock.step()
+    dut.io.releaseCommit.valid.expect(false.B)
+    dut.io.releaseCompletion.valid.expect(true.B)
+    dut.io.resident(command.hardwareWarpId.toInt).state
+      .expect(RtResidentState.Unbound)
+    dut.io.releaseCompletion.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.releaseCompletion.valid.expect(false.B)
+  }
+
   private def finalPdsWordMask(command: RtSpikeReplayCapture.Command,
                                address: BigInt): BigInt =
     command.lanes.foldLeft(BigInt(0)) { case (mask, (lane, laneAddress)) =>
@@ -295,6 +335,7 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
       .map(_.toInt).getOrElse(2000)
     val progressEvery = sys.env.get("VENTUS_RT_RTL_REPLAY_PROGRESS_PACKETS")
       .map(_.toInt).getOrElse(0)
+    val semanticCase = sys.env.get("VENTUS_RT_SEMANTIC_TRANSITION_CASE")
 
     require(packetLimit == 0 || selectedCommands.size == 1,
       "bounded replay prefixes cannot continue into another captured command")
@@ -319,6 +360,9 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
         dut.clock.setTimeout(0)
         initialize(dut, commands)
         dut.clock.step()
+
+        val observedReasons = mutable.ArrayBuffer.empty[BigInt]
+        val observedPacketCounts = mutable.ArrayBuffer.empty[Int]
 
         commands.zipWithIndex.foreach { case (command, commandIndex) =>
           val commandPrivateBlocks = command.lanes.values
@@ -399,8 +443,15 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
               assert(actual == expected,
                 s"compact-result mismatch for lane $lane after $packets packets: " +
                   s"RTL=0x${actual.toString(16)} Spike=0x${expected.toString(16)} " +
-                  s"history=${history.mkString("[", ", ", "]")}")
+                    s"history=${history.mkString("[", ", ", "]")}")
             }
+            val reasons = command.results.keys.toSeq.sorted.map { lane =>
+              dut.io.traverseWriteback.bits.result(lane).peek().litValue & 0xff
+            }.distinct
+            assert(reasons.size == 1,
+              s"one replay boundary produced mixed reasons: $reasons")
+            observedReasons += reasons.head
+            observedPacketCounts += packets
 
             if (sys.env.contains("VENTUS_RT_RTL_REPLAY_DEBUG_FIELDS")) {
               command.lanes.foreach { case (lane, address) =>
@@ -440,7 +491,66 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
             dut.io.traverseWriteback.ready.poke(true.B)
             dut.clock.step()
             dut.io.traverseWriteback.ready.poke(false.B)
+            if (commandIndex + 1 == commands.size) {
+              dut.io.resident(command.hardwareWarpId.toInt).state
+                .expect(RtResidentState.TerminalResident)
+              dut.io.resident(command.hardwareWarpId.toInt).liveRequestMask
+                .expect(0.U)
+            } else {
+              dut.io.resident(command.hardwareWarpId.toInt).state
+                .expect(RtResidentState.Active)
+              dut.io.resident(command.hardwareWarpId.toInt).liveRequestMask
+                .expect(command.issueMask.U)
+            }
           }
+        }
+
+        semanticCase.foreach { caseId =>
+          require(Set("equal_accept", "equal_ignore", "equal_terminate").contains(caseId),
+            s"unknown semantic transition case $caseId")
+          require(packetLimit == 0 && selectedCommands == Seq(0L, 1L),
+            "semantic transition evidence requires complete replay commands 0,1")
+          require(observedReasons.toSeq == Seq(BigInt(4), BigInt(2)),
+            s"expected intersection publication then terminal hit, got $observedReasons")
+
+          val initial = commands.head
+          val resumed = commands.last
+          val lane = initial.lanes.keys.min
+          val pds = initial.lanes(lane).pdsAddress
+          val privateAddress = resumed.lanes(lane).privateAddress
+          val flags = capturedWord(initial, pds + 0x08)
+          val selector = capturedWord(initial, pds + 0x0c)
+          val mask = selector & 0xff
+          val sbtOffset = (selector >> 8) & 0x0f
+          val sbtStride = (selector >> 12) & 0x0f
+          val missIndex = (selector >> 16) & 0xffff
+          val hotControl = capturedWord(resumed, privateAddress + 0x3c)
+          val instancePolicy = (hotControl >> 10) & 0x0f
+          require(mask != 0, "captured trace must carry a nonempty cull mask")
+          require(instancePolicy != 0,
+            "resumed private state must carry an observed instance policy")
+
+          releaseResident(dut, resumed)
+          val events = Seq(
+            "admission:publish", "admission:acquire", "work:seed",
+            "candidate:publish", "candidate:acquire", "return:publish",
+            "return:apply", "work:resume", "hit:commit",
+            "terminal:publish", "terminal:acquire", "work:close",
+            "release:commit", "release:notify")
+            .map(value => s"\"$value\"").mkString("[", ",", "]")
+          println(s"RT_SEMANTIC_TRANSITIONS {\"schema\":\"ventus_native_transition_v1\"," +
+            s"\"case\":\"$caseId\",\"events\":$events," +
+            s"\"field_observations\":{" +
+            s"\"trace.original_input.flags\":$flags," +
+            s"\"trace.original_input.mask\":$mask," +
+            s"\"trace.original_input.sbt_inputs\":{" +
+            s"\"offset\":$sbtOffset,\"stride\":$sbtStride,\"miss\":$missIndex}," +
+            s"\"trace.original_input.profile\":\"ventus_v5\"," +
+            s"\"traversal.ray_state.instance_policy\":$instancePolicy}," +
+            s"\"profile_facts\":{" +
+            s"\"candidate_reason\":${observedReasons.head}," +
+            s"\"terminal_reason\":${observedReasons.last}," +
+            s"\"packet_counts\":[${observedPacketCounts.mkString(",")}]} }")
         }
       }
     }
