@@ -199,6 +199,15 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
     tlas: BigInt,
     blas: BigInt)
 
+  private case class MultiInstanceFixture(
+    privateMemory: collection.mutable.Map[BigInt, BigInt],
+    globalMemory: collection.mutable.Map[BigInt, BigInt],
+    privateAddress: BigInt,
+    pdsAddress: BigInt,
+    tlas: BigInt,
+    nearBlas: BigInt,
+    farBlas: BigInt)
+
   private def opaqueTriangle(blas: BigInt, primitiveOffset: Int,
                              z: Float, primitiveIndex: Int,
                              geometryIndex: Int): BigInt = {
@@ -424,6 +433,121 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
     aabb = dword(aabb, 0x30, fixture.blas + 0x80)
     fixture.globalMemory(fixture.blas + 0x80) = aabb
     fixture
+  }
+
+  /** Two TLAS instances force a BLAS return between candidates.  Both use
+    * non-unit transforms, so reusing the first object-space ray instead of
+    * reloading the immutable public input produces a different second ray. */
+  private def transformedMultiInstanceFixture(): MultiInstanceFixture = {
+    val privateMemory = collection.mutable.Map.empty[BigInt, BigInt]
+    val globalMemory = collection.mutable.Map.empty[BigInt, BigInt]
+    val privateAddress = BigInt("1000", 16)
+    val pdsAddress = BigInt("2000", 16)
+    val tlas = BigInt("80000000", 16)
+    val nearBlas = BigInt("81000000", 16)
+    val farBlas = BigInt("82000000", 16)
+
+    var privateLine = BigInt("81", 16)
+    privateLine = word(privateLine, 0x30, fp(0.0f))
+    privateLine = word(privateLine, 0x34, fp(100.0f))
+    privateLine = word(privateLine, 0x38, 0)
+    privateLine = word(privateLine, 0x3c,
+      BigInt("ff", 16) | (BigInt(1) << 14) | (BigInt(1) << 15))
+    for (axis <- 0 until 3) {
+      privateLine = word(privateLine, 0x40 + axis * 4, fp(0.0f))
+      privateLine = word(privateLine, 0x4c + axis * 4,
+        if (axis < 2) BigInt("7f7fffff", 16) else fp(1.0f))
+      privateLine = word(privateLine, 0x60 + axis * 4,
+        if (axis < 2) fp(0.0f) else fp(1.0f))
+    }
+    privateLine = dword(privateLine, 0x58, tlas)
+    privateMemory(privateAddress) = privateLine
+    globalMemory(pdsAddress) = traceInput(tlas)
+
+    var rootBox = BigInt(0)
+    rootBox = word(rootBox, 0x00, BigInt("103", 16))
+    rootBox = word(rootBox, 0x04, BigInt("183", 16))
+    for (child <- 2 until 4) {
+      rootBox = word(rootBox, child * 4, BigInt("ffffffff", 16))
+    }
+    for (child <- 0 until 2) {
+      Seq(-2.0f, -2.0f, if (child == 0) 3.0f else 5.0f)
+        .zipWithIndex.foreach { case (value, axis) =>
+          rootBox = word(rootBox, 0x10 + axis * 0x10 + child * 4, fp(value))
+        }
+      Seq(2.0f, 2.0f, if (child == 0) 5.0f else 7.0f)
+        .zipWithIndex.foreach { case (value, axis) =>
+          rootBox = word(rootBox, 0x40 + axis * 0x10 + child * 4, fp(value))
+        }
+    }
+    rootBox = word(rootBox, 0x70, BigInt("ffffffff", 16))
+    rootBox |= BigInt("ff", 16) << (0x74 * 8)
+    rootBox |= BigInt(1) << (0x75 * 8)
+    globalMemory(tlas + 0x80) = rootBox
+
+    def instance(blas: BigInt, customIndex: Int, instanceIndex: Int,
+                 parentEdge: Int, objectToWorld: Seq[Float],
+                 worldToObject: Seq[Float]): BigInt = {
+      var record = BigInt(0)
+      record = dword(record, 0x00, blas)
+      record = word(record, 0x08, customIndex)
+      record = word(record, 0x0c, BigInt("ff", 16))
+      record = word(record, 0x10, instanceIndex + 4)
+      record = word(record, 0x14, 0)
+      record = word(record, 0x18, instanceIndex)
+      record = word(record, 0x1c, parentEdge)
+      objectToWorld.zipWithIndex.foreach { case (value, element) =>
+        record = word(record, 0x20 + element * 4, fp(value))
+      }
+      worldToObject.zipWithIndex.foreach { case (value, element) =>
+        record = word(record, 0x50 + element * 4, fp(value))
+      }
+      record
+    }
+
+    globalMemory(tlas + 0x100) = instance(
+      nearBlas, customIndex = 10, instanceIndex = 0, parentEdge = 0x80,
+      objectToWorld = Seq(
+        2.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.5f, 0.0f, 0.0f,
+        0.0f, 0.0f, 2.0f, 0.0f),
+      worldToObject = Seq(
+        0.5f, 0.0f, 0.0f, 0.0f,
+        0.0f, 2.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.5f, 0.0f))
+    globalMemory(tlas + 0x180) = instance(
+      farBlas, customIndex = 20, instanceIndex = 1, parentEdge = 0x81,
+      objectToWorld = Seq(
+        0.5f, 0.0f, 0.0f, 0.0f,
+        0.0f, 2.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.5f, 4.0f),
+      worldToObject = Seq(
+        2.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.5f, 0.0f, 0.0f,
+        0.0f, 0.0f, 2.0f, -8.0f))
+
+    def installBlas(base: BigInt, objectZ: Float, primitiveIndex: Int,
+                    geometryIndex: Int, instanceIndex: Int): Unit = {
+      var header = BigInt(0)
+      header = word(header, 0x00, BigInt("53415456", 16))
+      header = word(header, 0x04, BigInt("00500002", 16))
+      header = word(header, 0x08, 1)
+      header = word(header, 0x10, BigInt("82", 16))
+      header = word(header, 0x14, 1)
+      header = word(header, 0x18, BigInt("50", 16))
+      header = word(header, 0x1c, BigInt("70", 16))
+      globalMemory(base) = header
+      var triangle = opaqueTriangle(base, 0x80, objectZ,
+        primitiveIndex, geometryIndex)
+      triangle = word(triangle, 0x30, 0) // non-opaque: publish any-hit
+      triangle = word(triangle, 0x34, instanceIndex)
+      globalMemory(base + 0x80) = triangle
+    }
+    installBlas(nearBlas, 2.0f, 100, 10, 0)
+    installBlas(farBlas, 4.0f, 200, 20, 1)
+
+    MultiInstanceFixture(privateMemory, globalMemory, privateAddress,
+      pdsAddress, tlas, nearBlas, farBlas)
   }
 
   private def issueSingleTraversal(
@@ -1266,6 +1390,152 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
       dut.io.resident(0).liveRequestMask.expect(0.U)
       dut.io.resident(0).terminalMask.expect(1.U)
+      dut.io.protocolFault.valid.expect(false.B)
+    }
+  }
+
+  "two transformed instances reload the world ray between BLAS traversals" in {
+    test(new RtProductionCore(params, Some(schedulers), destinationIndexBits = 3))
+      .withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
+      initialize(dut)
+      dut.io.memoryRequest.ready.poke(false.B)
+      dut.clock.step()
+
+      val fixture = transformedMultiInstanceFixture()
+      def issue(destinationVreg: Int, issuePc: Int): Unit = {
+        dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+        dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+        dut.io.issueHeader.bits.destinationVreg.poke(destinationVreg.U)
+        dut.io.issueHeader.bits.issuePc.poke(issuePc.U)
+        dut.io.issueHeader.bits.activeLaneMask.poke(1.U)
+        dut.io.issueHeader.valid.poke(true.B)
+        dut.io.issueHeader.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.issueHeader.valid.poke(false.B)
+        sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress)
+        sendBeat(dut, RtIssueAddressKind.Private, fixture.privateAddress)
+      }
+      def runBoundary(limit: Int): collection.mutable.ArrayBuffer[ServicedRequest] = {
+        val serviced = collection.mutable.ArrayBuffer.empty[ServicedRequest]
+        var cycles = 0
+        while (!dut.io.traverseWriteback.valid.peek().litToBoolean && cycles < limit) {
+          if (dut.io.memoryRequest.valid.peek().litToBoolean) {
+            serviced += serviceOne(dut, fixture.privateMemory, fixture.globalMemory)
+          } else {
+            dut.io.protocolFault.valid.expect(false.B)
+            dut.clock.step()
+          }
+          cycles += 1
+        }
+        assert(dut.io.traverseWriteback.valid.peek().litToBoolean,
+          s"transformed multi-instance traversal timed out after $cycles cycles: $serviced")
+        serviced
+      }
+      def acceptWriteback(): Unit = {
+        dut.io.traverseWriteback.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.traverseWriteback.ready.poke(false.B)
+        dut.io.resident(0).state.expect(RtResidentState.Active)
+        dut.io.resident(0).liveRequestMask.expect(1.U)
+      }
+      def expectUlp(actualBits: BigInt, expected: Float,
+                    maxUlps: Int = 2): Unit = {
+        val expectedBits = fp(expected)
+        val distance = (actualBits - expectedBits).abs
+        assert(distance <= maxUlps,
+          s"expected $expected within $maxUlps ULPs, got bits 0x${actualBits.toString(16)}")
+      }
+
+      issue(destinationVreg = 20, issuePc = 0x200)
+      val first = runBoundary(900)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.AnyHitRequiredReason))
+      expectUlp(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x60), 4.0f)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x88) == 0)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x8c) == 10)
+      assert(loadDword(fixture.privateMemory, fixture.privateAddress + 0x58) ==
+        fixture.nearBlas)
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x48) == fp(0.0f))
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x68) == fp(0.5f))
+      assert(first.exists(request => !request.privatePort && !request.write &&
+        request.blockAddress == fixture.tlas + 0x100),
+        "near instance was not fetched")
+      acceptWriteback()
+
+      // Compiler normalized any-hit ignore return: no formal committed hit and
+      // no candidate state may become traversal authority.
+      for (offset <- 0x60 until 0x80 by 4) {
+        storeWord(fixture.globalMemory, fixture.pdsAddress + offset, 0)
+      }
+      storeWord(fixture.globalMemory, fixture.pdsAddress + 0x60, 0)
+      storeWord(fixture.globalMemory, fixture.pdsAddress + 0x64, 0)
+
+      issue(destinationVreg = 21, issuePc = 0x204)
+      val second = runBoundary(1100)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.AnyHitRequiredReason))
+      expectUlp(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x60), 6.0f)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x88) == 1)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0x8c) == 20)
+      assert(loadDword(fixture.privateMemory, fixture.privateAddress + 0x58) ==
+        fixture.farBlas)
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x48) == fp(-8.0f))
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x68) == fp(2.0f))
+      val secondInputReads = second.count(request => !request.privatePort &&
+        !request.write &&
+        request.destinationKind == RtMemDestinationKind.Operand.litValue &&
+        request.blockAddress == (fixture.pdsAddress & ~BigInt(0x7f)))
+      assert(secondInputReads == 1,
+        s"first BLAS return did not reload exactly one original trace input: $secondInputReads")
+      assert(second.exists(request => !request.privatePort && !request.write &&
+        request.blockAddress == fixture.tlas + 0x180),
+        "far instance was not fetched after the ignored near instance")
+      acceptWriteback()
+
+      val candidateMetadata = loadWord(
+        fixture.globalMemory, fixture.pdsAddress + 0x78)
+      val candidateT = loadWord(
+        fixture.globalMemory, fixture.pdsAddress + 0x60)
+      for (index <- 0 until 24) {
+        storeWord(fixture.globalMemory, fixture.pdsAddress + 0xc0 + index * 4,
+          loadWord(fixture.globalMemory, fixture.pdsAddress + 0x60 + index * 4))
+      }
+      storeWord(fixture.globalMemory, fixture.pdsAddress + 0xd8,
+        candidateMetadata | (BigInt(1) << 25))
+      for (offset <- 0x60 until 0x80 by 4) {
+        storeWord(fixture.globalMemory, fixture.pdsAddress + offset, 0)
+      }
+      storeWord(fixture.globalMemory, fixture.pdsAddress + 0x60, 1)
+      storeWord(fixture.globalMemory, fixture.pdsAddress + 0x64, candidateT)
+
+      issue(destinationVreg = 22, issuePc = 0x208)
+      val terminal = runBoundary(900)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+      val terminalInputReads = terminal.count(request => !request.privatePort &&
+        !request.write &&
+        request.destinationKind == RtMemDestinationKind.Operand.litValue &&
+        request.blockAddress == (fixture.pdsAddress & ~BigInt(0x7f)))
+      assert(terminalInputReads == 1,
+        s"second BLAS return did not reload exactly one original trace input: $terminalInputReads")
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x40) == fp(0.0f))
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x48) == fp(0.0f))
+      assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x68) == fp(1.0f))
+      expectUlp(loadWord(fixture.privateMemory, fixture.privateAddress + 0x34), 6.0f)
+      expectUlp(loadWord(fixture.globalMemory, fixture.pdsAddress + 0xc0), 6.0f)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0xe8) == 1)
+      assert(loadWord(fixture.globalMemory, fixture.pdsAddress + 0xec) == 20)
+
+      println("RT_SEMANTIC {\"scenario\":\"multi_instance_nonunit\"," +
+        "\"events\":[\"enter:near\",\"candidate:near\",\"ignore:near\"," +
+        "\"reload:world_tlas\",\"enter:far\",\"candidate:far\"," +
+        "\"accept:far\",\"reload:world_tlas\",\"terminal:hit:far\"]," +
+        "\"profile_facts\":{\"near_t\":4.0,\"far_t\":6.0," +
+        "\"near_custom_index\":0,\"far_custom_index\":1}}")
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
       dut.io.protocolFault.valid.expect(false.B)
     }
   }
