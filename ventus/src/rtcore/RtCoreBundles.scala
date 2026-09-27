@@ -154,6 +154,9 @@ class RtReleaseCompletion(params: RtCoreParams) extends Bundle {
 class RtOperationContext extends Bundle {
   val stackControl = UInt(RtStackControl.width.W)
   val frontierSlotClass = Vec(6, UInt(RtTarget.width.W))
+  /** Request-matching public handoff address captured from the resident
+    * binding at reservation. It is an address locator, not trace authority. */
+  val pdsAddress = UInt(32.W)
 }
 
 class RtOperationOperand(params: RtCoreParams) extends Bundle {
@@ -186,8 +189,9 @@ class RtPrimitiveOperand(params: RtCoreParams)
   extends RtComputeOperand(params, 1024, 512, 432)
 class RtInstanceOperand(params: RtCoreParams)
   extends RtComputeOperand(params, 1024, 1024, 584) {
-  // Current header validation reads words 0x00 through 0x1c only.
-  val auxiliaryData = UInt(256.W)
+  // Enter consumes the BLAS header prefix. Return consumes the immutable
+  // trace-input prefix from the request-matching public PDS handoff.
+  val auxiliaryData = UInt(1024.W)
 }
 class RtFrontierOperand(params: RtCoreParams) extends RtOperationOperand(params) {
   val committedHit = Bool()
@@ -238,7 +242,7 @@ class RtPrimitiveUnitResult(params: RtCoreParams) extends Bundle {
   val faultFacts = UInt(104.W)
 }
 
-/** Enter (584 bit) and return (392 bit) are producer-qualified overlays on the
+/** Enter (584 bit) and return (424 bit) are producer-qualified overlays on the
   * Instance producer's 584-bit physical result port. */
 class RtInstanceUnitResult(params: RtCoreParams) extends Bundle {
   val header = new RtUnitResultHeader(params.widths)

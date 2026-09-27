@@ -351,11 +351,12 @@ class RtComplexStackUnit(
       writeFrontier(offer, entries, next, classes,
         RtPrivateUpdateKind.InstanceReturnState)
       offer.privateDelta.fragmentValid := "b1111".U
-      offer.privateDelta.byteMask := (((BigInt(1) << 48) - 1) |
+      offer.privateDelta.byteMask := (((BigInt(1) << 52) - 1) |
         (((BigInt(1) << 68) - 1) << 60)).U(128.W)
       val returnHot = Cat(0.U(15.W), returned.parallelAxisMask, 0.U(5.W),
         context.committedHit, context.cullMask)
       offer.privateDelta.data := Cat(0.U(640.W), entries.asUInt) |
+        (returned.worldTmin.pad(1024) << (0x30 * 8)) |
         (returned.worldOrigin.asUInt.pad(1024) << (0x40 * 8)) |
         (returned.worldInverse.asUInt.pad(1024) << (0x4c * 8)) |
         (returned.tlasBase.pad(1024) << (0x58 * 8)) |

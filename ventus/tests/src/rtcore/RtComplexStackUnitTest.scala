@@ -164,6 +164,7 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.instanceReturn.bits.payload.worldOrigin.foreach(_.poke(0.U))
     dut.io.instanceReturn.bits.payload.worldDirection.foreach(_.poke(0.U))
     dut.io.instanceReturn.bits.payload.worldInverse.foreach(_.poke(0.U))
+    dut.io.instanceReturn.bits.payload.worldTmin.poke(0.U)
     dut.io.instanceReturn.bits.payload.tlasBase.poke(0.U)
     dut.io.instanceReturn.bits.payload.parentNodeRef.poke(0.U)
     dut.io.instanceReturn.bits.payload.parallelAxisMask.poke(0.U)
@@ -491,6 +492,7 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
           currentValid = true, currentSlot = 4),
         frontier(BigInt("83", 16), kind = RtFrontierEntryKind.CrossAsReturnValue))
       bits.payload.tlasBase.poke("h0000000080000000".U)
+      bits.payload.worldTmin.poke("h3f000000".U)
       bits.payload.parentNodeRef.poke("h201".U)
       bits.payload.parentChildAnchor.poke(2.U)
       bits.payload.rootSentinel.poke(false.B)
@@ -507,6 +509,13 @@ class RtComplexStackUnitTest extends AnyFreeSpec with ChiselScalatestTester {
         stack(1, top = 5, tlasLost = true).U)
       dut.io.offer.bits.header.readyTargetNext.expect(RtTarget.FrontierControl)
       dut.io.offer.bits.header.privateUpdateKind.expect(RtPrivateUpdateKind.InstanceReturnState)
+      val returnMask = dut.io.offer.bits.privateDelta.byteMask.peek().litValue
+      assert(((returnMask >> 0x30) & 0xf) == 0xf,
+        "instance return must publish the reloaded original tmin")
+      assert(((returnMask >> 0x34) & 0xf) == 0,
+        "instance return must preserve the current traversal tmax")
+      assert(((dut.io.offer.bits.privateDelta.data.peek().litValue >> (0x30 * 8)) &
+        0xffffffffL) == BigInt("3f000000", 16))
       assert(outputEntry(dut, 5) == frontier(BigInt("201", 16),
         kind = RtFrontierEntryKind.ParentResumeValue,
         anchor = 2, anchorValid = true))

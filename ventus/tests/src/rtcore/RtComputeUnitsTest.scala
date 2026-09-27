@@ -10,6 +10,28 @@ import chiseltest._
 import org.scalatest.freespec.AnyFreeSpec
 import rtcore._
 
+private class RtInstanceDualResult(params: RtCoreParams) extends Bundle {
+  val header = new RtUnitResultHeader(params.widths)
+  val enter = new RtInstanceEnterPayload
+  val returned = new RtInstanceReturnPayload
+  val faultFacts = UInt(104.W)
+}
+
+private class RtInstanceDualHarness(params: RtCoreParams) extends Module {
+  val io = IO(new Bundle {
+    val in = Flipped(chisel3.util.Decoupled(new RtInstanceOperand(params)))
+    val out = chisel3.util.Decoupled(new RtInstanceDualResult(params))
+  })
+  private val unit = Module(new RtInstanceUnit(params, latency = 1))
+  unit.io.in <> io.in
+  io.out.valid := unit.io.out.valid
+  unit.io.out.ready := io.out.ready
+  io.out.bits.header := unit.io.out.bits.header
+  io.out.bits.enter := unit.io.out.bits.payload.asTypeOf(new RtInstanceEnterPayload)
+  io.out.bits.returned := unit.io.out.bits.payload.asTypeOf(new RtInstanceReturnPayload)
+  io.out.bits.faultFacts := unit.io.out.bits.faultFacts
+}
+
 class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
   private val params = RtCoreParams(requestEntryCount = 8, warpCount = 2,
     laneCount = 8, issueLanesPerBeat = 4, bankCount = 4,
@@ -197,7 +219,7 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
   }
 
   "Instance functional path pipelines three axes through one reciprocal adapter" in {
-    test(new RtInstanceUnit(params, latency = 1)).withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
+    test(new RtInstanceDualHarness(params)).withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
       initialize(dut.io.in, dut.io.out.ready)
       dut.io.in.bits.diagnosticOverride.poke(false.B)
       dut.io.in.bits.requestControlIndex.poke(3.U)
@@ -205,6 +227,8 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.in.bits.selectedFrontierEntry.poke("h103".U)
 
       var privateLine = BigInt(0)
+      privateLine = word(privateLine, 0x30, fp(0.25f))
+      privateLine = word(privateLine, 0x34, fp(100.0f))
       privateLine = word(privateLine, 0x3c, BigInt("ff", 16))
       privateLine = dword(privateLine, 0x58, BigInt("80000000", 16))
       for (axis <- 0 until 3) {
@@ -265,6 +289,17 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
         returnInstance = word(returnInstance, 0x20 + element * 4, fp(value))
       }
       dut.io.in.bits.globalData.poke(returnInstance.U)
+      var originalInput = BigInt(0)
+      originalInput = dword(originalInput, 0x00, BigInt("80000000", 16))
+      Seq(10.0f, 20.0f, 30.0f).zipWithIndex.foreach { case (value, axis) =>
+        originalInput = word(originalInput, 0x20 + axis * 4, fp(value))
+      }
+      originalInput = word(originalInput, 0x2c, fp(0.5f))
+      Seq(2.0f, 4.0f, 8.0f).zipWithIndex.foreach { case (value, axis) =>
+        originalInput = word(originalInput, 0x30 + axis * 4, fp(value))
+      }
+      originalInput = word(originalInput, 0x3c, fp(200.0f))
+      dut.io.in.bits.auxiliaryData.poke(originalInput.U)
       dut.io.in.bits.stackControl.poke(((1 << 6) | (1 << 9)).U)
       dut.io.in.bits.selectedFrontierEntry.poke(((BigInt(3) << 32) | 0x103).U)
       dut.io.in.bits.requestControlIndex.poke(4.U)
@@ -277,11 +312,19 @@ class RtComputeUnitsTest extends AnyFreeSpec with ChiselScalatestTester {
         dut.clock.step()
         cycles += 1
       }
-      assert(cycles == 45,
-        s"reused instance datapath should complete in 45 cycles, observed $cycles")
+      assert(cycles < 45,
+        s"PDS reload return should bypass the transform schedule, observed $cycles cycles")
       dut.io.out.bits.header.requestControlIndex.expect(4.U)
       dut.io.out.bits.header.resultKind.expect(RtInstanceResultKind.ReturnTlasValue.U)
       dut.io.out.bits.faultFacts.expect(0.U)
+      dut.io.out.bits.returned.worldOrigin.zip(Seq(10.0f, 20.0f, 30.0f)).foreach {
+        case (actual, expected) => actual.expect(fp(expected).U)
+      }
+      dut.io.out.bits.returned.worldDirection.zip(Seq(2.0f, 4.0f, 8.0f)).foreach {
+        case (actual, expected) => actual.expect(fp(expected).U)
+      }
+      dut.io.out.bits.returned.worldTmin.expect(fp(0.5f).U)
+      dut.io.out.bits.returned.tlasBase.expect("h80000000".U)
     }
   }
 }

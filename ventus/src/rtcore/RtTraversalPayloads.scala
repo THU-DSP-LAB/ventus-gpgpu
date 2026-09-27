@@ -67,6 +67,7 @@ class RtInstanceReturnPayload extends Bundle {
   val worldOrigin = Vec(3, UInt(32.W))
   val worldDirection = Vec(3, UInt(32.W))
   val worldInverse = Vec(3, UInt(32.W))
+  val worldTmin = UInt(32.W)
   val tlasBase = UInt(64.W)
   val parentNodeRef = UInt(32.W)
   val parallelAxisMask = UInt(3.W)

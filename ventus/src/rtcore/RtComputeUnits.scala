@@ -1100,12 +1100,17 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
       reciprocalCaptureAxis := 0.U
       reciprocalsComplete := false.B
       for (i <- 0 until valueCount) {
-        valueReady(i) := (i < 18).B
+        valueReady(i) := (i < 18).B ||
+          (returnNow && (i >= 18 && i < 24).B)
         destinationBusy(i) := false.B
       }
       for (axis <- 0 until 3) {
         values(axis) := word(io.in.bits.privateData, 0x40 + axis * 4)
         values(3 + axis) := word(io.in.bits.privateData, 0x60 + axis * 4)
+        when(returnNow) {
+          values(18 + axis) := word(io.in.bits.auxiliaryData, 0x20 + axis * 4)
+          values(21 + axis) := word(io.in.bits.auxiliaryData, 0x30 + axis * 4)
+        }
       }
       for (element <- 0 until 12) {
         values(6 + element) := Mux(returnNow,
@@ -1115,7 +1120,7 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
       pc := 0.U
       addSent := false.B
       mulSent := false.B
-      state := execute
+      state := Mux(returnNow, reciprocals, execute)
     }
   }
   when(state === diagnosticDelay) {
@@ -1180,9 +1185,12 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     (checksBlasHeader && rootRef === "hffffffff".U && nodeCount =/= 0.U) ||
     nonEmptyRootMalformed
   private val noBlasWork = primaryNoBlasWork || emptyBlas
+  private val originalWorldTmin = word(heldOperand.auxiliaryData, 0x2c)
+  private val originalTlasBase = dword(heldOperand.auxiliaryData, 0x00)
   private val numericFault = transformedOrigin.map(value => !fpFinite(value)).reduce(_ || _) ||
     transformedDirection.map(value => fpNaN(value)).reduce(_ || _) ||
-    !fpFinite(values(27)) || values(27)(30, 0) === 0.U
+    (!returning && (!fpFinite(values(27)) || values(27)(30, 0) === 0.U)) ||
+    (returning && (!fpFinite(originalWorldTmin) || originalTlasBase(6, 0).orR))
   private val instanceEntryMalformed =
     RtFrontierEntry.reservedMalformed(heldOperand.selectedFrontierEntry) ||
       RtFrontierEntry.kind(heldOperand.selectedFrontierEntry) =/=
@@ -1213,8 +1221,8 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
   returnPayload.worldOrigin := transformedOrigin
   returnPayload.worldDirection := transformedDirection
   returnPayload.worldInverse := reciprocal
-  returnPayload.tlasBase := dword(heldOperand.privateData, 0x70) -
-    (heldOperand.selectedFrontierEntry(31, 0) & "hfffffff8".U)
+  returnPayload.worldTmin := originalWorldTmin
+  returnPayload.tlasBase := originalTlasBase
   returnPayload.parentNodeRef := (parentEdge & "hffffff80".U) | 1.U
   returnPayload.parallelAxisMask := VecInit(transformedDirection.map(_(30, 0) === 0.U)).asUInt
   returnPayload.parentChildAnchor := parentEdge(1, 0)

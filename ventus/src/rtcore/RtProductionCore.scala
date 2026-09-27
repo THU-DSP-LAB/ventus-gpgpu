@@ -164,6 +164,24 @@ class RtProductionCore(
       schedulers.io.stateWrite(target).bits.control.stackControl
     reservations(target).bits.context.frontierSlotClass :=
       schedulers.io.stateWrite(target).bits.control.frontierSlotClass
+    val reservationControl = schedulers.io.stateWrite(target).bits.control
+    val reservationWarpInRange = reservationControl.hardwareWarpId < params.warpCount.U
+    val reservationLaneInRange = reservationControl.laneId < params.laneCount.U
+    val reservationWarp = Mux(reservationWarpInRange,
+      reservationControl.hardwareWarpId, 0.U)
+    val reservationLane = Mux(reservationLaneInRange,
+      reservationControl.laneId(params.laneIndexBits - 1, 0), 0.U)
+    val reservationResident = frontend.io.resident(reservationWarp)
+    reservations(target).bits.context.pdsAddress :=
+      reservationResident.softwarePdsAddress(reservationLane)
+    when(reservations(target).valid) {
+      assert(reservationWarpInRange && reservationLaneInRange &&
+        reservationResident.state === RtResidentState.Active &&
+        reservationResident.liveRequestMask(reservationLane) &&
+        reservationResident.laneRequestIndex(reservationLane) ===
+          schedulers.io.stateWrite(target).bits.requestControlIndex,
+        "RT operand reservation must capture its matching resident PDS binding")
+    }
   }
   for (target <- 0 until 4) {
     assert(operandFetch.io.initialPrivateRead(target).fire === reservations(target).valid)

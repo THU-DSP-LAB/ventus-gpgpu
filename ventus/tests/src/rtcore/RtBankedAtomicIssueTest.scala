@@ -81,6 +81,7 @@ class RtBankedAtomicIssueHarness extends Module {
     reservations(t).bits.context.stackControl := sched.io.stateWrite(t).bits.control.stackControl
     reservations(t).bits.context.frontierSlotClass :=
       sched.io.stateWrite(t).bits.control.frontierSlotClass
+    reservations(t).bits.context.pdsAddress := 0.U
     arb.io.out(t).ready := io.bankReady(t) && !io.seed
     store.io.bankWrite(t).valid := io.seed || (arb.io.out(t).valid && io.bankReady(t))
     store.io.bankWrite(t).bits := arb.io.out(t).bits

@@ -220,6 +220,18 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
     triangle
   }
 
+  private def traceInput(tlas: BigInt): BigInt = {
+    var input = BigInt(0)
+    input = dword(input, 0x00, tlas)
+    input = word(input, 0x2c, fp(0.0f))
+    for (axis <- 0 until 3) {
+      input = word(input, 0x20 + axis * 4, fp(0.0f))
+      input = word(input, 0x30 + axis * 4,
+        if (axis == 2) fp(1.0f) else fp(0.0f))
+    }
+    word(input, 0x3c, fp(100.0f))
+  }
+
   /** Minimal TLAS -> identity instance -> BLAS triangle scene.  Its two ray
     * flag profiles model the paths used by SaschaWillems raytracingshadows:
     * a normal primary ray and an opaque terminate-on-first-hit shadow ray. */
@@ -246,6 +258,7 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
     }
     privateLine = dword(privateLine, 0x58, tlas)
     privateMemory(privateAddress) = privateLine
+    globalMemory(pdsAddress) = traceInput(tlas)
 
     var rootBox = BigInt(0)
     rootBox = word(rootBox, 0x00, BigInt("103", 16))
@@ -501,6 +514,13 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       assert(loadDword(fixture.globalMemory, fixture.pdsAddress + 0xe0) ==
         expectedPrimitiveRef)
 
+      val pdsInputReads = serviced.count(request => !request.privatePort &&
+        !request.write && request.blockAddress ==
+          (fixture.pdsAddress & ~BigInt(0x7f)))
+      assert(pdsInputReads == (if (terminateOnFirstHit) 0 else 1),
+        s"TLAS return PDS input read count was $pdsInputReads " +
+          s"terminate=$terminateOnFirstHit")
+
       if (multiCandidate) {
         val nearReads = serviced.count(request => !request.privatePort &&
           !request.write && request.blockAddress == fixture.blas + 0x100)
@@ -684,8 +704,9 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
 
       val fixture = opaqueTlasBlasFixture(rayFlags = 0)
       val secondPrivate = fixture.privateAddress + 0x80
-      val secondPds = fixture.pdsAddress + 0x80
+      val secondPds = fixture.pdsAddress + 0x180
       fixture.privateMemory(secondPrivate) = fixture.privateMemory(fixture.privateAddress)
+      fixture.globalMemory(secondPds) = traceInput(fixture.tlas)
 
       dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
       dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
@@ -734,8 +755,9 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
 
       val fixture = opaqueTlasBlasFixture(rayFlags = 0)
       val secondPrivate = fixture.privateAddress + 0x80
-      val secondPds = fixture.pdsAddress + 0x80
+      val secondPds = fixture.pdsAddress + 0x180
       fixture.privateMemory(secondPrivate) = fixture.privateMemory(fixture.privateAddress)
+      fixture.globalMemory(secondPds) = traceInput(fixture.tlas)
 
       dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
       dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
@@ -842,6 +864,7 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       val secondPrivate = BigInt("3000", 16)
       val secondPds = BigInt("4000", 16)
       fixture.privateMemory(secondPrivate) = fixture.privateMemory(fixture.privateAddress)
+      fixture.globalMemory(secondPds) = traceInput(fixture.tlas)
 
       def issueWarp(warp: Int, privateAddress: BigInt, pdsAddress: BigInt): Unit = {
         dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
@@ -919,6 +942,7 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       }
       privateLine = dword(privateLine, 0x58, tlas)
       privateMemory(privateAddress) = privateLine
+      globalMemory(pdsAddress) = traceInput(tlas)
 
       var rootBox = BigInt(0)
       rootBox = word(rootBox, 0x00, BigInt("103", 16))
@@ -1098,6 +1122,10 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.traverseWriteback.bits.issuePc.expect("h184".U)
       assert(resumed.count(_.destinationKind == RtMemDestinationKind.Resume.litValue) == 3,
         "resume did not acquire private P1, S3 and S6 exactly once")
+      assert(resumed.count(request => !request.privatePort && !request.write &&
+        request.destinationKind == RtMemDestinationKind.Operand.litValue &&
+        request.blockAddress == (pdsAddress & ~BigInt(0x7f))) == 1,
+        "TLAS return did not reload the original PDS trace input exactly once")
       assert(loadWord(privateMemory, privateAddress + 0x34) ==
         BigInt("409fffff", 16))
       assert((loadWord(privateMemory, privateAddress + 0x3c) & (BigInt(1) << 8)) != 0)
@@ -1221,6 +1249,10 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       assert(resumed.count(request => !request.privatePort && !request.write &&
         request.blockAddress == fixture.tlas + 0x100) == 1,
         "accepted procedural hit did not execute the protected BLAS return")
+      assert(resumed.count(request => !request.privatePort && !request.write &&
+        request.destinationKind == RtMemDestinationKind.Operand.litValue &&
+        request.blockAddress == (fixture.pdsAddress & ~BigInt(0x7f))) == 1,
+        "procedural TLAS return did not reload the original PDS trace input")
       assert(loadWord(fixture.privateMemory, fixture.privateAddress + 0x34) ==
         fp(5.0f))
       assert((loadWord(fixture.privateMemory, fixture.privateAddress + 0x3c) &

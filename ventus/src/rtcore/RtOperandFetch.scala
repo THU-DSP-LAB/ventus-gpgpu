@@ -137,8 +137,6 @@ class RtOperandFetch(
   private val frontierIdentity = RegInit(VecInit(Seq.fill(params.frontierSlots)(
     0.U.asTypeOf(new SlotIdentity))))
   private val frontierPrivate = RegInit(VecInit(Seq.fill(params.frontierSlots)(0.U(512.W))))
-  private val instanceAuxIssued = RegInit(VecInit(Seq.fill(params.instanceSlots)(false.B)))
-  private val instanceAuxReceived = RegInit(VecInit(Seq.fill(params.instanceSlots)(false.B)))
   private val instancePrimaryReceived = RegInit(VecInit(Seq.fill(params.instanceSlots)(false.B)))
   private val instancePrimaryMask = Reg(Vec(params.instanceSlots, UInt(4.W)))
   // VTAS V2 only requires non-Box4 records to be eight-byte aligned.  A
@@ -156,6 +154,9 @@ class RtOperandFetch(
   private val instancePrimaryStage = RegInit(VecInit(
     Seq.fill(params.instanceSlots)(0.U(3.W))))
   private val instanceFirstLine = Reg(Vec(params.instanceSlots, UInt(1024.W)))
+  private val instanceAuxiliaryStage = RegInit(VecInit(
+    Seq.fill(params.instanceSlots)(0.U(3.W))))
+  private val instanceAuxiliaryFirstLine = Reg(Vec(params.instanceSlots, UInt(1024.W)))
 
   private def capture(count: Int, reservation: ValidIO[RtOperandReservation],
                       identity: Vec[SlotIdentity]): Unit = {
@@ -182,14 +183,9 @@ class RtOperandFetch(
   when(io.instanceReservation.valid) {
     val slot = narrowSlot(io.instanceReservation.bits.slotIndex, params.instanceSlots)
     instancePrimaryStage(slot) := primaryNeedFirst
-  }
-  private val reservedInstanceSlot = narrowSlot(
-    io.instanceReservation.bits.slotIndex, params.instanceSlots)
-  when(io.instanceReservation.valid) {
-    instanceAuxIssued(reservedInstanceSlot) := false.B
-    instanceAuxReceived(reservedInstanceSlot) := false.B
-    instancePrimaryReceived(reservedInstanceSlot) := false.B
-    instancePrimaryMask(reservedInstanceSlot) := 0.U
+    instanceAuxiliaryStage(slot) := primaryNeedFirst
+    instancePrimaryReceived(slot) := false.B
+    instancePrimaryMask(slot) := 0.U
   }
 
   private class ProgressEvent extends Bundle {
@@ -341,8 +337,9 @@ class RtOperandFetch(
     frontierIdentity, frontierPrivate)
 
   // A live instance enter reads the 80-byte BLAS header after the immutable
-  // instance node.  Return operations and visibility-masked instances do not
-  // need this second packet.
+  // instance node. A return reads the immutable 64-byte trace-input prefix
+  // from the request-matching public PDS handoff. An arbitrarily 4-byte-aligned
+  // PDS prefix may span two physical 128-byte Memory Unit packets.
   private val auxiliaryBase = flatCount
   for (slot <- 0 until params.instanceSlots) {
     val candidateIndex = auxiliaryBase + slot
@@ -352,16 +349,22 @@ class RtOperandFetch(
     val blasBase = instanceGlobal(slot)(63, 0)
     val primaryComplete = instancePrimaryReceived(slot)
     val needsHeader = !stack.crossAs && (visibility & cullMask).orR && blasBase.orR
+    val needsAuxiliary = stack.crossAs || needsHeader
+    val auxiliaryStage = instanceAuxiliaryStage(slot)
     candidates(candidateIndex).valid :=
       io.instanceStatus(slot).state === RtOperationSlotState.ReservedCollecting &&
-        instanceIdentity(slot).valid && primaryComplete && needsHeader &&
-        !instanceAuxIssued(slot)
+        instanceIdentity(slot).valid && primaryComplete && needsAuxiliary &&
+        (auxiliaryStage === primaryNeedFirst || auxiliaryStage === primaryNeedTail)
     candidates(candidateIndex).target := RtTarget.Instance
     candidates(candidateIndex).slotIndex := slot.U
     candidates(candidateIndex).ownerRequestIndex := io.instanceStatus(slot).ownerRequestIndex
     candidates(candidateIndex).isAuxiliary := true.B
-    candidates(candidateIndex).fragmentValid := "b0111".U
-    candidates(candidateIndex).addressBase := blasBase(31, 0)
+    candidates(candidateIndex).isRecordTail := auxiliaryStage === primaryNeedTail
+    // A response is a physical 128-byte packet. Only the logical prefix is
+    // retained after alignment/assembly; the extra bytes gain no authority.
+    candidates(candidateIndex).fragmentValid := "b1111".U
+    candidates(candidateIndex).addressBase := Mux(stack.crossAs,
+      instanceIdentity(slot).context.pdsAddress, blasBase(31, 0))
   }
 
   private val candidateMask = VecInit(candidates.map(_.valid)).asUInt
@@ -459,7 +462,9 @@ class RtOperandFetch(
         progressEvent.update.globalIssuedMask := activePacket.logicalFragmentValid
       }
     }.elsewhen(activePacket.isAuxiliary) {
-      instanceAuxIssued(narrowSlot(activePacket.slotIndex, params.instanceSlots)) := true.B
+      val slot = narrowSlot(activePacket.slotIndex, params.instanceSlots)
+      instanceAuxiliaryStage(slot) := Mux(activePacket.isRecordTail,
+        primaryWaitTail, primaryWaitFirst)
     }.otherwise {
       progressValid := true.B
       progressEvent.target := activePacket.target
@@ -575,21 +580,36 @@ class RtOperandFetch(
       val assembledInstance =
         (Cat(instanceHighLine, instanceLowLine) >>
           (instanceOffset << 3))(1023, 0)
-      val instanceAuxiliaryResponse = instanceResponse && !takePrivateResponse &&
-        instancePrimaryReceived(instanceSlot) && instanceAuxIssued(instanceSlot) &&
-        !instanceAuxReceived(instanceSlot)
       val primaryStack = RtStackControl.unpack(instanceIdentity(instanceSlot).context.stackControl)
+      val auxiliaryWaitingFirst =
+        instanceAuxiliaryStage(instanceSlot) === primaryWaitFirst
+      val auxiliaryWaitingTail =
+        instanceAuxiliaryStage(instanceSlot) === primaryWaitTail
+      val instanceAuxiliaryResponse = instanceResponse && !takePrivateResponse &&
+        instancePrimaryReceived(instanceSlot) &&
+        (auxiliaryWaitingFirst || auxiliaryWaitingTail)
+      val auxiliaryOffset = Mux(primaryStack.crossAs,
+        instanceIdentity(instanceSlot).context.pdsAddress(6, 0), 0.U)
+      val auxiliaryCrosses = primaryStack.crossAs && auxiliaryOffset > 64.U
+      val auxiliaryLowLine = Mux(auxiliaryWaitingTail,
+        instanceAuxiliaryFirstLine(instanceSlot), responseBits.data)
+      val auxiliaryHighLine = Mux(auxiliaryWaitingTail, responseBits.data, 0.U)
+      val assembledAuxiliary =
+        (Cat(auxiliaryHighLine, auxiliaryLowLine) >>
+          (auxiliaryOffset << 3))(1023, 0)
       val primaryVisibility = responseBits.data(0x0c * 8 + 7, 0x0c * 8)
       val primaryCullMask = instancePrivate(instanceSlot)(0x3c * 8 + 7, 0x3c * 8)
       val primaryBlasBase = responseBits.data(63, 0)
-      val instancePrimaryNeedsHeader = instanceResponse && !takePrivateResponse &&
-        !instanceAuxiliaryResponse && !responseBits.accessFault && !primaryStack.crossAs &&
-        (primaryVisibility & primaryCullMask).orR && primaryBlasBase.orR
+      val instancePrimaryNeedsAuxiliary = instanceResponse && !takePrivateResponse &&
+        !instanceAuxiliaryResponse && !responseBits.accessFault &&
+        (primaryStack.crossAs ||
+          ((primaryVisibility & primaryCullMask).orR && primaryBlasBase.orR))
       val assembledVisibility = assembledInstance(0x0c * 8 + 7, 0x0c * 8)
       val assembledBlasBase = assembledInstance(63, 0)
-      val stagedInstanceNeedsHeader = stagedInstanceResponse && instanceWaitingTail &&
-        !responseBits.accessFault && !primaryStack.crossAs &&
-        (assembledVisibility & primaryCullMask).orR && assembledBlasBase.orR
+      val stagedInstanceNeedsAuxiliary = stagedInstanceResponse && instanceWaitingTail &&
+        !responseBits.accessFault &&
+        (primaryStack.crossAs ||
+          ((assembledVisibility & primaryCullMask).orR && assembledBlasBase.orR))
 
       when(stagedPrimitiveResponse) {
         when(responseBits.accessFault) {
@@ -630,7 +650,7 @@ class RtOperandFetch(
           // Every non-zero-offset 128-byte instance spans two current lines.
           instanceFirstLine(instanceSlot) := responseBits.data
           instancePrimaryStage(instanceSlot) := primaryNeedTail
-        }.elsewhen(stagedInstanceNeedsHeader) {
+        }.elsewhen(stagedInstanceNeedsAuxiliary) {
           instanceGlobal(instanceSlot) := assembledInstance
           instancePrimaryStage(instanceSlot) := primaryComplete
           instancePrimaryReceived(instanceSlot) := true.B
@@ -646,12 +666,16 @@ class RtOperandFetch(
           progressEvent.update.globalReceivedMask :=
             io.instanceStatus(instanceSlot).globalRequiredMask
         }
-      }.elsewhen(instancePrimaryNeedsHeader) {
+      }.elsewhen(instancePrimaryNeedsAuxiliary) {
         // The operation-slot global response is acknowledged only after the
         // referenced BLAS header has returned, keeping unitIssue closed.
         instanceGlobal(instanceSlot) := responseBits.data
         instancePrimaryReceived(instanceSlot) := true.B
         instancePrimaryMask(instanceSlot) := responseBits.fragmentValid
+      }.elsewhen(instanceAuxiliaryResponse && !responseBits.accessFault &&
+          auxiliaryWaitingFirst && auxiliaryCrosses) {
+        instanceAuxiliaryFirstLine(instanceSlot) := responseBits.data
+        instanceAuxiliaryStage(instanceSlot) := primaryNeedTail
       }.otherwise {
         progressValid := true.B
         progressEvent.target := Mux(nodeResponse, RtTarget.Node,
@@ -678,8 +702,8 @@ class RtOperandFetch(
           when(takePrivateResponse) {
             instancePrivate(instanceSlot) := responseBits.data
           }.elsewhen(instanceAuxiliaryResponse) {
-            instanceAuxiliary(instanceSlot) := responseBits.data
-            instanceAuxReceived(instanceSlot) := true.B
+            instanceAuxiliary(instanceSlot) := assembledAuxiliary
+            instanceAuxiliaryStage(instanceSlot) := primaryComplete
           }.otherwise {
             instanceGlobal(instanceSlot) := responseBits.data
           }
@@ -720,7 +744,7 @@ class RtOperandFetch(
     }
     out.bits match {
       case instance: RtInstanceOperand =>
-        instance.auxiliaryData := auxiliaryData(issueSlot)(255, 0)
+        instance.auxiliaryData := auxiliaryData(issueSlot)
       case _ =>
     }
     out.bits.selectedFrontierEntry := selectedEntry(privateLine, selected.context)

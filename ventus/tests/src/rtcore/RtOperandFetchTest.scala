@@ -409,6 +409,130 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  "cross-AS return loads and assembles an unaligned request-owned PDS prefix" in {
+    test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
+      initialize(dut)
+      val owner = 3
+      val pdsAddress = BigInt("20e4", 16)
+      val pdsOffset = (pdsAddress & 0x7f).toInt
+      val activeInstance = BigInt("80000100", 16)
+      val selected = (BigInt(RtFrontierEntryKind.CrossAsReturnValue) << 32) | 0x103
+      val reservation = dut.io.instanceReservation
+      reservation.bits.slotIndex.poke(0.U)
+      reservation.bits.ownerRequestIndex.poke(owner.U)
+      reservation.bits.context.stackControl.poke(((1 << 6) | (1 << 9)).U)
+      reservation.bits.context.frontierSlotClass.foreach(_.poke(RtTarget.Node))
+      reservation.bits.context.pdsAddress.poke(pdsAddress.U)
+      reservation.valid.poke(true.B)
+      val status = dut.io.instanceStatus(0)
+      status.state.poke(RtOperationSlotState.ReservedCollecting)
+      status.ownerRequestIndex.poke(owner.U)
+      status.privateRequiredMask.poke("hf".U)
+      status.privateIssuedMask.poke("hf".U)
+      status.globalRequiredMask.poke("hf".U)
+      dut.clock.step()
+      reservation.valid.poke(false.B)
+
+      var privateData = selected
+      privateData |= activeInstance << (0x70 * 8)
+      val response = dut.io.memoryResponse
+      response.bits.data.poke(privateData.U)
+      response.bits.accessFault.poke(false.B)
+      response.bits.isWriteAck.poke(false.B)
+      response.bits.fragmentValid.poke("hf".U)
+      response.bits.destinationKind.poke(RtMemDestinationKind.Operand)
+      response.bits.operandRole.poke(RtMemOperandRole.RayState)
+      response.bits.ownerRequestIndex.poke(owner.U)
+      response.bits.destinationIndex.poke(0.U)
+      response.valid.poke(true.B)
+      acceptResponse(dut)
+      response.valid.poke(false.B)
+      dut.io.instanceProgress.bits.update.privateReceivedMask.expect("hf".U)
+      status.privateReceivedMask.poke("hf".U)
+      dut.clock.step()
+
+      def waitForRequest(address: BigInt): Unit = {
+        var cycles = 0
+        while (!dut.io.memoryRequest.valid.peek().litToBoolean && cycles < 16) {
+          dut.clock.step()
+          cycles += 1
+        }
+        assert(cycles < 16, s"request 0x${address.toString(16)} did not appear")
+        dut.io.memoryRequest.bits.blockAddress.expect(address.U)
+        dut.io.memoryRequest.bits.ownerRequestIndex.expect(owner.U)
+      }
+      def acceptRequest(): Unit = {
+        dut.io.memoryRequest.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.memoryRequest.ready.poke(false.B)
+      }
+      def returnGlobal(data: BigInt, role: UInt): Unit = {
+        response.bits.data.poke(data.U)
+        response.bits.fragmentValid.poke("hf".U)
+        response.bits.operandRole.poke(role)
+        response.valid.poke(true.B)
+        var cycles = 0
+        while (!response.ready.peek().litToBoolean && cycles < 8) {
+          dut.clock.step()
+          cycles += 1
+        }
+        assert(cycles < 8, "global response did not drain after progress serialization")
+        dut.clock.step()
+        response.valid.poke(false.B)
+      }
+
+      waitForRequest(activeInstance)
+      dut.io.memoryRequest.bits.operandRole.expect(RtMemOperandRole.Scene)
+      for (_ <- 0 until 3) {
+        dut.io.memoryRequest.bits.blockAddress.expect(activeInstance.U)
+        dut.clock.step()
+      }
+      acceptRequest()
+      status.globalIssuedMask.poke("hf".U)
+      var instance = BigInt(0)
+      instance |= BigInt("ffffffff", 16) << (0x1c * 8)
+      returnGlobal(instance, RtMemOperandRole.Scene)
+      dut.io.instanceProgress.valid.expect(false.B)
+
+      val firstBlock = pdsAddress & ~BigInt(0x7f)
+      waitForRequest(firstBlock)
+      dut.io.memoryRequest.bits.operandRole.expect(RtMemOperandRole.Auxiliary)
+      acceptRequest()
+      var prefix = BigInt(0)
+      prefix |= BigInt("80000000", 16)
+      prefix |= BigInt("3f000000", 16) << (0x2c * 8)
+      prefix |= BigInt("3f800000", 16) << (0x30 * 8)
+      prefix |= BigInt("40000000", 16) << (0x34 * 8)
+      prefix |= BigInt("40400000", 16) << (0x38 * 8)
+      val lineMask = (BigInt(1) << 1024) - 1
+      val firstLine = (prefix << (pdsOffset * 8)) & lineMask
+      val secondLine = prefix >> ((128 - pdsOffset) * 8)
+      returnGlobal(firstLine, RtMemOperandRole.Auxiliary)
+      dut.io.instanceProgress.valid.expect(false.B)
+
+      waitForRequest(firstBlock + 128)
+      dut.io.memoryRequest.bits.operandRole.expect(RtMemOperandRole.Auxiliary)
+      acceptRequest()
+      returnGlobal(secondLine, RtMemOperandRole.Auxiliary)
+      dut.io.instanceProgress.bits.update.globalReceivedMask.expect("hf".U)
+      status.globalIssuedMask.poke("hf".U)
+      status.globalReceivedMask.poke("hf".U)
+      status.state.poke(RtOperationSlotState.ReadyForUnit)
+      dut.clock.step()
+
+      dut.io.instanceUnitIssue.bits.slotIndex.poke(0.U)
+      dut.io.instanceUnitIssue.bits.ownerRequestIndex.poke(owner.U)
+      dut.io.instanceUnitIssue.valid.poke(true.B)
+      dut.io.instanceOperand.ready.poke(true.B)
+      dut.io.instanceOperand.valid.expect(true.B)
+      val observedPrefix = dut.io.instanceOperand.bits.auxiliaryData.peek().litValue &
+        ((BigInt(1) << 512) - 1)
+      assert(observedPrefix == prefix)
+      dut.io.instanceOperand.bits.selectedFrontierEntry.expect(selected.U)
+      dut.clock.step()
+    }
+  }
+
   "four target ingress descriptors enqueue together and drain without owner loss" in {
     test(new RtOperandFetch(scheduler, destinationIndexBits = 2)) { dut =>
       initialize(dut)
