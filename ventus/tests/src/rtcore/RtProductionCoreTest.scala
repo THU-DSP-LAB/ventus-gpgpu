@@ -865,7 +865,47 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
         RtCompactResult(RtCompactResult.ClosestHitReadyReason))
       dut.io.traverseWriteback.bits.result(1).expect(
         RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+      assert(serviced.map(_.owner).distinct.size == 2,
+        s"two-lane traversal did not preserve two request owners: $serviced")
       dut.io.protocolFault.valid.expect(false.B)
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.io.resident(0).liveRequestMask.expect(0.U)
+      dut.io.resident(0).terminalMask.expect("b11".U)
+
+      dut.io.releaseCompletion.ready.poke(false.B)
+      dut.io.issueHeader.bits.operation.poke(RtHardOp.Release)
+      dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+      dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+      dut.io.issueHeader.bits.issuePc.poke("h1b4".U)
+      dut.io.issueHeader.bits.activeLaneMask.poke("b11".U)
+      dut.io.issueHeader.valid.poke(true.B)
+      dut.io.issueHeader.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.issueHeader.valid.poke(false.B)
+      sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress, beatIndex = 0)
+      sendBeat(dut, RtIssueAddressKind.Pds, secondPds, beatIndex = 1)
+      dut.io.releaseCommit.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.clock.step()
+      dut.io.releaseCommit.valid.expect(false.B)
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.releaseCompletion.valid.expect(false.B)
+
+      println("RT_SEMANTIC_MULTILANE {\"schema\":\"ventus_native_multilane_v1\"," +
+        "\"case\":\"production_full_mask_terminal_aggregate\"," +
+        "\"component\":\"RtProductionCore\",\"original_mask\":3," +
+        "\"lane_ids\":[0,1],\"distinct_request_owners\":2," +
+        "\"rounds\":[{\"issue_mask\":3,\"aggregate_mask\":3," +
+        "\"terminal_mask\":3,\"continuation_mask\":0}]," +
+        "\"final_live_mask\":0,\"final_terminal_mask\":3," +
+        "\"release_mask\":3,\"release_commit_before_notify\":true}")
     }
   }
 
@@ -1391,6 +1431,145 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.resident(0).liveRequestMask.expect(0.U)
       dut.io.resident(0).terminalMask.expect(1.U)
       dut.io.protocolFault.valid.expect(false.B)
+    }
+  }
+
+  "two procedural lanes aggregate every continuation round before terminal release" in {
+    val concurrentSchedulers = RtTargetSchedulerSetParams(params, 2, 2, 2, 2)
+    test(new RtProductionCore(params, Some(concurrentSchedulers), destinationIndexBits = 3))
+      .withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
+      initialize(dut)
+      dut.io.memoryRequest.ready.poke(false.B)
+      dut.clock.step()
+
+      val fixture = proceduralTlasBlasFixture()
+      val secondPrivate = fixture.privateAddress + 0x80
+      val secondPds = fixture.pdsAddress + 0x180
+      fixture.privateMemory(secondPrivate) = fixture.privateMemory(fixture.privateAddress)
+      fixture.globalMemory(secondPds) = traceInput(fixture.tlas)
+
+      def issue(destinationVreg: Int, issuePc: Int): Unit = {
+        dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+        dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+        dut.io.issueHeader.bits.destinationVreg.poke(destinationVreg.U)
+        dut.io.issueHeader.bits.issuePc.poke(issuePc.U)
+        dut.io.issueHeader.bits.activeLaneMask.poke("b11".U)
+        dut.io.issueHeader.valid.poke(true.B)
+        dut.io.issueHeader.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.issueHeader.valid.poke(false.B)
+        sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress, beatIndex = 0)
+        sendBeat(dut, RtIssueAddressKind.Pds, secondPds, beatIndex = 1)
+        sendBeat(dut, RtIssueAddressKind.Private, fixture.privateAddress, beatIndex = 0)
+        sendBeat(dut, RtIssueAddressKind.Private, secondPrivate, beatIndex = 1)
+      }
+
+      def runBoundary(limit: Int): collection.mutable.ArrayBuffer[ServicedRequest] = {
+        val requests = collection.mutable.ArrayBuffer.empty[ServicedRequest]
+        var cycles = 0
+        while (!dut.io.traverseWriteback.valid.peek().litToBoolean && cycles < limit) {
+          if (dut.io.memoryRequest.valid.peek().litToBoolean) {
+            requests += serviceOne(dut, fixture.privateMemory, fixture.globalMemory)
+          } else {
+            dut.io.protocolFault.valid.expect(false.B)
+            dut.clock.step()
+          }
+          cycles += 1
+        }
+        assert(dut.io.traverseWriteback.valid.peek().litToBoolean,
+          s"two-lane procedural boundary timed out: $requests")
+        requests
+      }
+
+      issue(destinationVreg = 13, issuePc = 0x1b0)
+      val initial = runBoundary(limit = 1400)
+      dut.io.traverseWriteback.bits.writeMask.expect("b11".U)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.IntersectionRequiredReason))
+      dut.io.traverseWriteback.bits.result(1).expect(
+        RtCompactResult(RtCompactResult.IntersectionRequiredReason))
+      assert(initial.map(_.owner).distinct.size == 2,
+        s"initial continuation round lost per-lane owners: $initial")
+      assert(initial.count(request => !request.privatePort && request.write) == 6,
+        "two-lane candidate publication did not write S3-S5 once per lane")
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.Active)
+      dut.io.resident(0).currentTraverseValid.expect(false.B)
+      dut.io.resident(0).liveRequestMask.expect("b11".U)
+      dut.io.resident(0).terminalMask.expect(0.U)
+
+      for (pds <- Seq(fixture.pdsAddress, secondPds)) {
+        val candidateMetadata = loadWord(fixture.globalMemory, pds + 0x78)
+        for (index <- 0 until 24) {
+          storeWord(fixture.globalMemory, pds + 0xc0 + index * 4,
+            loadWord(fixture.globalMemory, pds + 0x60 + index * 4))
+        }
+        storeWord(fixture.globalMemory, pds + 0xc0, fp(5.0f))
+        storeWord(fixture.globalMemory, pds + 0xd8,
+          candidateMetadata | (BigInt(1) << 25))
+        for (offset <- 0x60 until 0x80 by 4) {
+          storeWord(fixture.globalMemory, pds + offset, 0)
+        }
+        storeWord(fixture.globalMemory, pds + 0x60, 1)
+        storeWord(fixture.globalMemory, pds + 0x64, fp(5.0f))
+      }
+
+      issue(destinationVreg = 14, issuePc = 0x1b4)
+      val resumed = runBoundary(limit = 1000)
+      dut.io.traverseWriteback.bits.writeMask.expect("b11".U)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+      dut.io.traverseWriteback.bits.result(1).expect(
+        RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+      assert(resumed.map(_.owner).distinct.size == 2,
+        s"resumed continuation round lost per-lane owners: $resumed")
+      assert(resumed.count(_.destinationKind ==
+        RtMemDestinationKind.Resume.litValue) == 6,
+        "two-lane resume did not acquire P1, S3 and S6 once per lane")
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.io.resident(0).liveRequestMask.expect(0.U)
+      dut.io.resident(0).terminalMask.expect("b11".U)
+
+      dut.io.releaseCompletion.ready.poke(false.B)
+      dut.io.issueHeader.bits.operation.poke(RtHardOp.Release)
+      dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+      dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+      dut.io.issueHeader.bits.issuePc.poke("h1b8".U)
+      dut.io.issueHeader.bits.activeLaneMask.poke("b11".U)
+      dut.io.issueHeader.valid.poke(true.B)
+      dut.io.issueHeader.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.issueHeader.valid.poke(false.B)
+      sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress, beatIndex = 0)
+      sendBeat(dut, RtIssueAddressKind.Pds, secondPds, beatIndex = 1)
+      dut.io.releaseCommit.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.clock.step()
+      dut.io.releaseCommit.valid.expect(false.B)
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.releaseCompletion.valid.expect(false.B)
+      dut.io.protocolFault.valid.expect(false.B)
+
+      println("RT_SEMANTIC_MULTILANE {\"schema\":\"ventus_native_multilane_v1\"," +
+        "\"case\":\"production_continuation_rounds\"," +
+        "\"component\":\"RtProductionCore\",\"original_mask\":3," +
+        "\"lane_ids\":[0,1],\"distinct_request_owners\":2," +
+        "\"rounds\":[{\"issue_mask\":3,\"aggregate_mask\":3," +
+        "\"terminal_mask\":0,\"continuation_mask\":3}," +
+        "{\"issue_mask\":3,\"aggregate_mask\":3," +
+        "\"terminal_mask\":3,\"continuation_mask\":0}]," +
+        "\"final_live_mask\":0,\"final_terminal_mask\":3," +
+        "\"release_mask\":3,\"release_commit_before_notify\":true}")
     }
   }
 

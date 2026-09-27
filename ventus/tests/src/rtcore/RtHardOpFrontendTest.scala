@@ -250,6 +250,14 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.releaseCompletion.ready.poke(true.B)
       dut.clock.step()
       dut.io.resident(0).state.expect(RtResidentState.Unbound)
+
+      println("RT_SEMANTIC_MULTILANE {\"schema\":\"ventus_native_multilane_v1\"," +
+        "\"case\":\"frontend_full_mask_terminal_aggregate\"," +
+        "\"component\":\"RtHardOpFrontend\",\"original_mask\":5," +
+        "\"lane_ids\":[0,2],\"lane_results\":[17,34]," +
+        "\"partial_completion_blocked\":true,\"aggregate_count\":1," +
+        "\"aggregate_mask\":5,\"terminal_mask\":5,\"live_mask\":0," +
+        "\"release_mask\":5,\"release_commit_before_notify\":true}")
     }
   }
 
