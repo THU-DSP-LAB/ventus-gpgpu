@@ -159,6 +159,52 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  "a retired transaction locator is rebound to the new logical owner" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+
+      val firstId = enqueue(dut, 0x1000, owner = 3, destination = 1, fragments = 1)
+      acceptPhysical(dut)
+      dut.io.backendResponse.bits.localTransactionId.poke(firstId.U)
+      dut.io.backendResponse.bits.data.poke("h1111".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(3.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(1.U)
+      dut.io.logicalResponse.bits.data.expect("h1111".U)
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.outstandingMask.expect(0.U)
+
+      val secondId = enqueue(dut, 0x1080, owner = 6, destination = 2, fragments = 2)
+      assert(secondId == firstId)
+      acceptPhysical(dut)
+      dut.io.backendResponse.bits.localTransactionId.poke(secondId.U)
+      dut.io.backendResponse.bits.data.poke("h2222".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(6.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(2.U)
+      dut.io.logicalResponse.bits.data.expect("h2222".U)
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.outstandingMask.expect(0.U)
+
+      println("RT_SEMANTIC_REUSE {\"schema\":\"ventus_native_reuse_v1\"," +
+        "\"case\":\"memory_transaction_quiescent_reuse\"," +
+        "\"transaction_locator_reused\":true,\"old_owner\":3," +
+        "\"new_owner\":6,\"new_response_routed_to_new_owner\":true," +
+        "\"outstanding_final\":0}")
+    }
+  }
+
   "one holding accepts consecutive packets and retains only metadata until reordered returns" in {
     test(new RtMemoryUnit(params)) { dut =>
       initialize(dut)

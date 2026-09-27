@@ -406,6 +406,10 @@ class RtOperandFetchTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step(3)
       progresses.foreach(_.valid.expect(false.B))
       dut.io.protocolFault.valid.expect(false.B)
+      println("RT_SEMANTIC_REUSE {\"schema\":\"ventus_native_reuse_v1\"," +
+        "\"case\":\"operation_destination_owner_reuse\"," +
+        "\"destination_slot_reused\":true,\"old_owner_rejected\":true," +
+        "\"old_response_published\":false}")
     }
   }
 

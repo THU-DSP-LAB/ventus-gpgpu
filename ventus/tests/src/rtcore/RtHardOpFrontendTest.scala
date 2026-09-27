@@ -13,7 +13,7 @@ import rtcore._
 class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   private val storeParams = RtRequestControlStoreParams(
     params.requestEntryCount,
-    readPortCount = 1,
+    readPortCount = 2,
     params.widths,
     params.bankCount
   )
@@ -36,6 +36,8 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
     val releaseIssueEligible = Output(UInt(params.warpCount.W))
     val readyMask = Output(Vec(4, UInt(params.requestEntryCount.W)))
     val freeMask = Output(UInt(params.requestEntryCount.W))
+    val debugControlReadIndex = Input(UInt(params.widths.requestIndexBits.W))
+    val debugControlRead = Output(new RtRequestControlEntry(params.widths))
   })
 
   private val frontend = Module(new RtHardOpFrontend(params))
@@ -50,12 +52,21 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   frontend.io.freeMask := store.io.freeMask
   frontend.io.controlRead := store.io.controlRead(0)
   store.io.readIndex(0) := frontend.io.controlReadIndex
+  store.io.readIndex(1) := io.debugControlReadIndex
+  io.debugControlRead := store.io.controlRead(1)
   frontend.io.controlWrite.ready := true.B
   store.io.write.valid := frontend.io.controlWrite.valid
   store.io.write.bits := frontend.io.controlWrite.bits
   for (bank <- 0 until params.bankCount) {
     store.io.bankWrite(bank).valid := false.B
     store.io.bankWrite(bank).bits := 0.U.asTypeOf(store.io.bankWrite(bank).bits)
+    when(io.completion.fire && io.completion.bits.terminal &&
+      io.completion.bits.requestControlIndex % params.bankCount.U === bank.U) {
+      store.io.bankWrite(bank).valid := true.B
+      store.io.bankWrite(bank).bits.requestControlIndex :=
+        io.completion.bits.requestControlIndex
+      store.io.bankWrite(bank).bits.control.phase := RtRequestPhase.Free
+    }
   }
 
   frontend.io.completion <> io.completion
@@ -120,6 +131,7 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.releaseCompletion.ready.poke(false.B)
     dut.io.protocolFault.ready.poke(false.B)
     dut.io.resumeRequest.ready.poke(true.B)
+    dut.io.debugControlReadIndex.poke(0.U)
   }
 
   private def sendHeader(
@@ -292,6 +304,67 @@ class RtHardOpFrontendTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
       dut.io.resident(0).originalBoundMask.expect("h01".U)
       dut.io.resident(0).softwarePdsAddress(0).expect("h8000".U)
+    }
+  }
+
+  "released request and private locators are rebound without stale state" in {
+    test(new RtHardOpFrontendHarness(params)) { dut =>
+      initialize(dut)
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+
+      val observedRequests = scala.collection.mutable.ArrayBuffer.empty[BigInt]
+      val observedResults = scala.collection.mutable.ArrayBuffer.empty[BigInt]
+      for (iteration <- 0 to params.requestEntryCount) {
+        val pds = BigInt(0x9000 + iteration * 0x100)
+        val privateAddress = BigInt(0x1100 + iteration * 0x100)
+        val result = BigInt(0x40 + iteration)
+        sendHeader(dut, RtHardOp.Traverse, mask = 0x01,
+          destination = 1 + iteration, pc = 0x100 + iteration * 8)
+        sendBeat(dut, RtIssueAddressKind.Pds, 0x01,
+          Seq(pds, 0, 0, 0))
+        sendBeat(dut, RtIssueAddressKind.Private, 0x01,
+          Seq(privateAddress, 0, 0, 0))
+        dut.clock.step(4)
+
+        val request = dut.io.resident(0).laneRequestIndex(0).peek().litValue
+        observedRequests += request
+        dut.io.resident(0).softwarePdsAddress(0).expect(pds.U)
+        dut.io.debugControlReadIndex.poke(request.U)
+        dut.io.debugControlRead.hardwareWarpId.expect(0.U)
+        dut.io.debugControlRead.laneId.expect(0.U)
+        dut.io.debugControlRead.privateSlotAddress.expect(privateAddress.U)
+        completeLane(dut, lane = 0, request, result, terminal = true)
+        dut.io.traverseWriteback.valid.expect(true.B)
+        dut.io.traverseWriteback.bits.result(0).expect(result.U)
+        observedResults += dut.io.traverseWriteback.bits.result(0).peek().litValue
+        dut.clock.step()
+        dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+
+        sendHeader(dut, RtHardOp.Release, mask = 0x01,
+          destination = 0, pc = 0x104 + iteration * 8)
+        sendBeat(dut, RtIssueAddressKind.Pds, 0x01,
+          Seq(pds, 0, 0, 0))
+        dut.io.releaseCommit.valid.expect(true.B)
+        dut.io.releaseCommit.bits.hardwareWarpId.expect(0.U)
+        dut.clock.step()
+        dut.io.resident(0).state.expect(RtResidentState.Unbound)
+        dut.io.releaseCompletion.valid.expect(true.B)
+        dut.clock.step()
+      }
+
+      assert(observedRequests.distinct.size == 1)
+      assert(observedRequests.last == observedRequests.head)
+      assert(observedResults == (0 to params.requestEntryCount).map(i => BigInt(0x40 + i)))
+      dut.io.freeMask.expect("hff".U)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+
+      println("RT_SEMANTIC_REUSE {\"schema\":\"ventus_native_reuse_v1\"," +
+        "\"case\":\"request_private_locator_reuse\",\"iterations\":9," +
+        "\"request_slot_reused\":true,\"private_locator_rebound\":true," +
+        "\"result_isolation\":true,\"release_before_reuse\":true," +
+        "\"free_mask_final\":255,\"resident_unbound_final\":true}")
     }
   }
 
