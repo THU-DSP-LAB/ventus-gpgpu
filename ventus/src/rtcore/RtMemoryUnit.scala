@@ -96,6 +96,8 @@ class RtMemoryUnit(params: RtMemoryUnitParams) extends Module {
     entries(requestBits.localTransactionId).dispatched := true.B
   }
   when(io.logicalRequest.fire) {
+    assert(!entries(allocationId).valid,
+      "RT memory transaction ID must be quiescent before reassignment")
     requestValid := true.B
     requestBits.accessKind := io.logicalRequest.bits.accessKind
     requestBits.localTransactionId := allocationId

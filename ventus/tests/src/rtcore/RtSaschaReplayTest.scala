@@ -336,9 +336,12 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
     val progressEvery = sys.env.get("VENTUS_RT_RTL_REPLAY_PROGRESS_PACKETS")
       .map(_.toInt).getOrElse(0)
     val semanticCase = sys.env.get("VENTUS_RT_SEMANTIC_TRANSITION_CASE")
+    val independentLifetimes = semanticCase.contains("nested_child_trace")
 
     require(packetLimit == 0 || selectedCommands.size == 1,
       "bounded replay prefixes cannot continue into another captured command")
+    require(!independentLifetimes || selectedCommands == Seq(0L, 1L),
+      "nested child-trace evidence requires captured parent and child commands 0,1")
 
     s"real Sascha replay commands ${selectedCommands.mkString(",")} run through production RTL" in {
       val commands = selectedCommands.map(RtSpikeReplayCapture.load(replayPath, _))
@@ -369,7 +372,12 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
             .map(_.privateAddress & ~BigInt(0x7f)).toSet
           command.initialBlocks.foreach { case (block, data) =>
             if (commandPrivateBlocks.contains(block)) {
-              if (commandIndex == 0 || !privateMemory.contains(block)) {
+              if (independentLifetimes || commandIndex == 0 ||
+                  !privateMemory.contains(block)) {
+                // A child trace is a fresh RTCore lifetime.  Software owns the
+                // interval between parent release and child admission and may
+                // initialize the same physical private allocation for the new
+                // trace before issuing its next RT_TRAVERSE.
                 privateMemory(block) = data
               } else {
                 // RequestControlStore owns the logical six-entry frontier;
@@ -491,7 +499,13 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
             dut.io.traverseWriteback.ready.poke(true.B)
             dut.clock.step()
             dut.io.traverseWriteback.ready.poke(false.B)
-            if (commandIndex + 1 == commands.size) {
+            if (independentLifetimes) {
+              dut.io.resident(command.hardwareWarpId.toInt).state
+                .expect(RtResidentState.TerminalResident)
+              dut.io.resident(command.hardwareWarpId.toInt).liveRequestMask
+                .expect(0.U)
+              releaseResident(dut, command)
+            } else if (commandIndex + 1 == commands.size) {
               dut.io.resident(command.hardwareWarpId.toInt).state
                 .expect(RtResidentState.TerminalResident)
               dut.io.resident(command.hardwareWarpId.toInt).liveRequestMask
@@ -505,52 +519,83 @@ class RtSaschaReplayTest extends AnyFreeSpec with ChiselScalatestTester {
           }
         }
 
-        semanticCase.foreach { caseId =>
-          require(Set("equal_accept", "equal_ignore", "equal_terminate").contains(caseId),
-            s"unknown semantic transition case $caseId")
-          require(packetLimit == 0 && selectedCommands == Seq(0L, 1L),
-            "semantic transition evidence requires complete replay commands 0,1")
-          require(observedReasons.toSeq == Seq(BigInt(4), BigInt(2)),
-            s"expected intersection publication then terminal hit, got $observedReasons")
+        semanticCase.foreach {
+          case caseId @ ("equal_accept" | "equal_ignore" | "equal_terminate") =>
+            require(packetLimit == 0 && selectedCommands == Seq(0L, 1L),
+              "semantic transition evidence requires complete replay commands 0,1")
+            require(observedReasons.toSeq == Seq(BigInt(4), BigInt(2)),
+              s"expected intersection publication then terminal hit, got $observedReasons")
 
-          val initial = commands.head
-          val resumed = commands.last
-          val lane = initial.lanes.keys.min
-          val pds = initial.lanes(lane).pdsAddress
-          val privateAddress = resumed.lanes(lane).privateAddress
-          val flags = capturedWord(initial, pds + 0x08)
-          val selector = capturedWord(initial, pds + 0x0c)
-          val mask = selector & 0xff
-          val sbtOffset = (selector >> 8) & 0x0f
-          val sbtStride = (selector >> 12) & 0x0f
-          val missIndex = (selector >> 16) & 0xffff
-          val hotControl = capturedWord(resumed, privateAddress + 0x3c)
-          val instancePolicy = (hotControl >> 10) & 0x0f
-          require(mask != 0, "captured trace must carry a nonempty cull mask")
-          require(instancePolicy != 0,
-            "resumed private state must carry an observed instance policy")
+            val initial = commands.head
+            val resumed = commands.last
+            val lane = initial.lanes.keys.min
+            val pds = initial.lanes(lane).pdsAddress
+            val privateAddress = resumed.lanes(lane).privateAddress
+            val flags = capturedWord(initial, pds + 0x08)
+            val selector = capturedWord(initial, pds + 0x0c)
+            val mask = selector & 0xff
+            val sbtOffset = (selector >> 8) & 0x0f
+            val sbtStride = (selector >> 12) & 0x0f
+            val missIndex = (selector >> 16) & 0xffff
+            val hotControl = capturedWord(resumed, privateAddress + 0x3c)
+            val instancePolicy = (hotControl >> 10) & 0x0f
+            require(mask != 0, "captured trace must carry a nonempty cull mask")
+            require(instancePolicy != 0,
+              "resumed private state must carry an observed instance policy")
 
-          releaseResident(dut, resumed)
-          val events = Seq(
-            "admission:publish", "admission:acquire", "work:seed",
-            "candidate:publish", "candidate:acquire", "return:publish",
-            "return:apply", "work:resume", "hit:commit",
-            "terminal:publish", "terminal:acquire", "work:close",
-            "release:commit", "release:notify")
-            .map(value => s"\"$value\"").mkString("[", ",", "]")
-          println(s"RT_SEMANTIC_TRANSITIONS {\"schema\":\"ventus_native_transition_v1\"," +
-            s"\"case\":\"$caseId\",\"events\":$events," +
-            s"\"field_observations\":{" +
-            s"\"trace.original_input.flags\":$flags," +
-            s"\"trace.original_input.mask\":$mask," +
-            s"\"trace.original_input.sbt_inputs\":{" +
-            s"\"offset\":$sbtOffset,\"stride\":$sbtStride,\"miss\":$missIndex}," +
-            s"\"trace.original_input.profile\":\"ventus_v5\"," +
-            s"\"traversal.ray_state.instance_policy\":$instancePolicy}," +
-            s"\"profile_facts\":{" +
-            s"\"candidate_reason\":${observedReasons.head}," +
-            s"\"terminal_reason\":${observedReasons.last}," +
-            s"\"packet_counts\":[${observedPacketCounts.mkString(",")}]} }")
+            releaseResident(dut, resumed)
+            val events = Seq(
+              "admission:publish", "admission:acquire", "work:seed",
+              "candidate:publish", "candidate:acquire", "return:publish",
+              "return:apply", "work:resume", "hit:commit",
+              "terminal:publish", "terminal:acquire", "work:close",
+              "release:commit", "release:notify")
+              .map(value => s"\"$value\"").mkString("[", ",", "]")
+            println(s"RT_SEMANTIC_TRANSITIONS {\"schema\":\"ventus_native_transition_v1\"," +
+              s"\"case\":\"$caseId\",\"events\":$events," +
+              s"\"field_observations\":{" +
+              s"\"trace.original_input.flags\":$flags," +
+              s"\"trace.original_input.mask\":$mask," +
+              s"\"trace.original_input.sbt_inputs\":{" +
+              s"\"offset\":$sbtOffset,\"stride\":$sbtStride,\"miss\":$missIndex}," +
+              s"\"trace.original_input.profile\":\"ventus_v5\"," +
+              s"\"traversal.ray_state.instance_policy\":$instancePolicy}," +
+              s"\"profile_facts\":{" +
+              s"\"candidate_reason\":${observedReasons.head}," +
+              s"\"terminal_reason\":${observedReasons.last}," +
+              s"\"packet_counts\":[${observedPacketCounts.mkString(",")}]} }")
+
+          case "nested_child_trace" =>
+            require(packetLimit == 0 && independentLifetimes,
+              "nested child-trace evidence requires complete independent lifetimes")
+            require(observedReasons.toSeq == Seq(BigInt(2), BigInt(1)),
+              s"expected parent hit then child miss, got $observedReasons")
+            val parent = commands.head
+            val child = commands.last
+            require(parent.hardwareWarpId == child.hardwareWarpId,
+              "captured parent and child traces must execute on the same hardware warp")
+            require(parent.issueMask == child.issueMask && parent.lanes.keySet == child.lanes.keySet,
+              "captured parent and child traces must preserve the participating lanes")
+            require(parent.lanes == child.lanes,
+              "software must rebind the captured child trace to the same canonical allocations")
+            val events = Seq(
+              "parent_trace:admit", "parent_trace:terminal",
+              "parent_trace:release_commit", "parent_trace:release_notify",
+              "child_trace:admit", "child_trace:terminal",
+              "child_trace:release_commit", "child_trace:release_notify")
+              .map(value => s"\"$value\"").mkString("[", ",", "]")
+            println(s"RT_NESTED_TRACE_RTL_PROOF {\"schema\":\"ventus_nested_trace_rtl_v1\"," +
+              s"\"case\":\"closest_hit_child_trace\",\"events\":$events," +
+              s"\"capture_commands\":[${parent.id},${child.id}]," +
+              s"\"hardware_warp_id\":${parent.hardwareWarpId}," +
+              s"\"issue_mask\":${parent.issueMask}," +
+              s"\"terminal_reasons\":[${observedReasons.mkString(",")}]," +
+              s"\"packet_counts\":[${observedPacketCounts.mkString(",")}]," +
+              s"\"independent_release_cycles\":2," +
+              s"\"runtime_capture_replayed\":true,\"rtl_lifetimes_closed\":true}")
+
+          case other =>
+            throw new IllegalArgumentException(s"unknown semantic transition case $other")
         }
       }
     }

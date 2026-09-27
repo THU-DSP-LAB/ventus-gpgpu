@@ -111,6 +111,10 @@ class RtResidentWarpRecord(params: RtCoreParams) extends Bundle {
   val liveRequestMask = UInt(params.laneCount.W)
   val completedMask = UInt(params.laneCount.W)
   val terminalMask = UInt(params.laneCount.W)
+  /** Lanes omitted by a legal strict-subset resume. Their request/private
+    * ownership is closed, while the original public binding remains live
+    * until the warp-level RT_RELEASE. */
+  val shrinkClosedMask = UInt(params.laneCount.W)
   val destinationVreg = UInt(params.destinationVregBits.W)
   val issuePc = UInt(32.W)
   val softwarePdsAddress = Vec(params.laneCount, UInt(32.W))

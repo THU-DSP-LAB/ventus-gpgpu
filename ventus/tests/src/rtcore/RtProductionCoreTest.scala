@@ -1434,6 +1434,149 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  "strict-subset resume closes omitted lane before retained traversal" in {
+    val concurrentSchedulers = RtTargetSchedulerSetParams(params, 2, 2, 2, 2)
+    test(new RtProductionCore(params, Some(concurrentSchedulers), destinationIndexBits = 3))
+      .withAnnotations(Seq(IcarusBackendAnnotation)) { dut =>
+      initialize(dut)
+      dut.io.memoryRequest.ready.poke(false.B)
+      dut.clock.step()
+
+      val fixture = proceduralTlasBlasFixture()
+      val secondPrivate = fixture.privateAddress + 0x80
+      val secondPds = fixture.pdsAddress + 0x180
+      fixture.privateMemory(secondPrivate) = fixture.privateMemory(fixture.privateAddress)
+      fixture.globalMemory(secondPds) = traceInput(fixture.tlas)
+
+      def issue(mask: BigInt, destinationVreg: Int, issuePc: Int): Unit = {
+        dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+        dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+        dut.io.issueHeader.bits.destinationVreg.poke(destinationVreg.U)
+        dut.io.issueHeader.bits.issuePc.poke(issuePc.U)
+        dut.io.issueHeader.bits.activeLaneMask.poke(mask.U)
+        dut.io.issueHeader.valid.poke(true.B)
+        dut.io.issueHeader.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.issueHeader.valid.poke(false.B)
+        if ((mask & 1) != 0) {
+          sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress, beatIndex = 0)
+          sendBeat(dut, RtIssueAddressKind.Private, fixture.privateAddress, beatIndex = 0)
+        }
+        if ((mask & 2) != 0) {
+          sendBeat(dut, RtIssueAddressKind.Pds, secondPds, beatIndex = 1)
+          sendBeat(dut, RtIssueAddressKind.Private, secondPrivate, beatIndex = 1)
+        }
+      }
+
+      def runBoundary(limit: Int): collection.mutable.ArrayBuffer[ServicedRequest] = {
+        val requests = collection.mutable.ArrayBuffer.empty[ServicedRequest]
+        var cycles = 0
+        while (!dut.io.traverseWriteback.valid.peek().litToBoolean && cycles < limit) {
+          if (dut.io.memoryRequest.valid.peek().litToBoolean) {
+            requests += serviceOne(dut, fixture.privateMemory, fixture.globalMemory)
+          } else {
+            dut.io.protocolFault.valid.expect(false.B)
+            dut.clock.step()
+          }
+          cycles += 1
+        }
+        assert(dut.io.traverseWriteback.valid.peek().litToBoolean,
+          s"mask-shrink boundary timed out: $requests")
+        requests
+      }
+
+      issue(mask = 3, destinationVreg = 13, issuePc = 0x1c0)
+      val initial = runBoundary(limit = 1400)
+      dut.io.traverseWriteback.bits.writeMask.expect("b11".U)
+      dut.io.traverseWriteback.bits.result(0).expect(
+        RtCompactResult(RtCompactResult.IntersectionRequiredReason))
+      dut.io.traverseWriteback.bits.result(1).expect(
+        RtCompactResult(RtCompactResult.IntersectionRequiredReason))
+      val request0 = dut.io.resident(0).laneRequestIndex(0).peek().litValue
+      val request1 = dut.io.resident(0).laneRequestIndex(1).peek().litValue
+      assert(request0 != request1)
+      assert(initial.map(_.owner).distinct.size == 2)
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).liveRequestMask.expect("b11".U)
+      dut.io.resident(0).shrinkClosedMask.expect(0.U)
+
+      val candidateMetadata = loadWord(fixture.globalMemory, secondPds + 0x78)
+      for (index <- 0 until 24) {
+        storeWord(fixture.globalMemory, secondPds + 0xc0 + index * 4,
+          loadWord(fixture.globalMemory, secondPds + 0x60 + index * 4))
+      }
+      storeWord(fixture.globalMemory, secondPds + 0xc0, fp(5.0f))
+      storeWord(fixture.globalMemory, secondPds + 0xd8,
+        candidateMetadata | (BigInt(1) << 25))
+      for (offset <- 0x60 until 0x80 by 4) {
+        storeWord(fixture.globalMemory, secondPds + offset, 0)
+      }
+      storeWord(fixture.globalMemory, secondPds + 0x60, 1)
+      storeWord(fixture.globalMemory, secondPds + 0x64, fp(5.0f))
+
+      issue(mask = 2, destinationVreg = 14, issuePc = 0x1c4)
+      var cycles = 0
+      while (!dut.io.resident(0).currentTraverseValid.peek().litToBoolean && cycles < 60) {
+        dut.io.protocolFault.valid.expect(false.B)
+        dut.clock.step()
+        cycles += 1
+      }
+      assert(cycles < 60, "strict-subset resume did not commit")
+      dut.io.resident(0).currentIssueMask.expect("b10".U)
+      dut.io.resident(0).liveRequestMask.expect("b10".U)
+      dut.io.resident(0).terminalMask.expect(0.U)
+      dut.io.resident(0).shrinkClosedMask.expect("b01".U)
+      dut.io.resident(0).laneRequestIndex(1).expect(request1.U)
+
+      val resumed = runBoundary(limit = 1000)
+      dut.io.traverseWriteback.bits.writeMask.expect("b10".U)
+      dut.io.traverseWriteback.bits.result(1).expect(
+        RtCompactResult(RtCompactResult.ClosestHitReadyReason))
+      assert(resumed.forall(_.owner == request1),
+        s"omitted request reappeared after shrink: $resumed")
+
+      dut.io.traverseWriteback.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.traverseWriteback.ready.poke(false.B)
+      dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+      dut.io.resident(0).liveRequestMask.expect(0.U)
+      dut.io.resident(0).terminalMask.expect("b10".U)
+      dut.io.resident(0).shrinkClosedMask.expect("b01".U)
+
+      dut.io.releaseCompletion.ready.poke(false.B)
+      dut.io.issueHeader.bits.operation.poke(RtHardOp.Release)
+      dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+      dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+      dut.io.issueHeader.bits.issuePc.poke("h1c8".U)
+      dut.io.issueHeader.bits.activeLaneMask.poke("b11".U)
+      dut.io.issueHeader.valid.poke(true.B)
+      dut.io.issueHeader.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.issueHeader.valid.poke(false.B)
+      sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress, beatIndex = 0)
+      sendBeat(dut, RtIssueAddressKind.Pds, secondPds, beatIndex = 1)
+      dut.io.releaseCommit.valid.expect(true.B)
+      dut.clock.step()
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.protocolFault.valid.expect(false.B)
+
+      println("RT_MASK_SHRINK_PROBE {\"schema\":\"ventus_mask_shrink_probe_v2\"," +
+        "\"case\":\"omitted_lane_mask_shrink\",\"original_mask\":3," +
+        "\"next_mask\":2,\"live_mask_after_resume\":2," +
+        "\"terminal_mask\":2,\"shrink_closed_mask\":1," +
+        "\"omitted_request_released\":true," +
+        "\"retained_request_preserved\":true," +
+        "\"original_mask_release_passed\":true," +
+        "\"common_contract_satisfied\":true}")
+    }
+  }
+
   "two procedural lanes aggregate every continuation round before terminal release" in {
     val concurrentSchedulers = RtTargetSchedulerSetParams(params, 2, 2, 2, 2)
     test(new RtProductionCore(params, Some(concurrentSchedulers), destinationIndexBits = 3))

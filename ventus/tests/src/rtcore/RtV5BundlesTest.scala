@@ -84,7 +84,8 @@ class RtV5BundlesTest extends AnyFreeSpec with ChiselScalatestTester {
     assert((new RtProtocolFault(widths)).getWidth == 75)
     assert((new RtHardOpIssueHeader(coreParams)).getWidth == 76)
     assert((new RtHardOpIssueLaneBeat(coreParams)).getWidth == 267)
-    assert((new RtResidentWarpRecord(coreParams)).getWidth == 2507)
+    assert((new RtResidentWarpRecord(coreParams)).getWidth ==
+      2507 + coreParams.laneCount) // one disposition bit per shrink-closed lane
     assert((new RtTraverseWriteback(coreParams)).getWidth == 1099)
     assert((new RtReleaseCompletion(coreParams)).getWidth == 35)
     assert((new RtRequestCommitState(coreParams.widths)).getWidth == 63)

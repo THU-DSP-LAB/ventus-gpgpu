@@ -63,10 +63,11 @@ class RtHardOpFrontendAdmissionTest extends AnyFreeSpec with ChiselScalatestTest
       kind: UInt,
       beat: Int,
       firstAddress: BigInt,
-      privateAddresses: Boolean = false): Unit = {
+      privateAddresses: Boolean = false,
+      laneValid: Int = 3): Unit = {
     dut.io.issueLaneBeat.bits.addressKind.poke(kind)
     dut.io.issueLaneBeat.bits.beatIndex.poke(beat.U)
-    dut.io.issueLaneBeat.bits.laneValid.poke("b11".U)
+    dut.io.issueLaneBeat.bits.laneValid.poke(laneValid.U)
     dut.io.issueLaneBeat.bits.address(0).poke(firstAddress.U)
     dut.io.issueLaneBeat.bits.address(1).poke(
       (firstAddress + (if (privateAddresses) 0x80 else 4)).U)
@@ -76,7 +77,7 @@ class RtHardOpFrontendAdmissionTest extends AnyFreeSpec with ChiselScalatestTest
     dut.io.issueLaneBeat.valid.poke(false.B)
   }
 
-  "a paused resident bypasses a fresh whole-mask admission that cannot fit" in {
+  "a paused resident bypasses fresh admission and atomically closes an omitted lane" in {
     test(new RtHardOpFrontend(params)) { dut =>
       initialize(dut)
       dut.clock.step()
@@ -149,15 +150,16 @@ class RtHardOpFrontendAdmissionTest extends AnyFreeSpec with ChiselScalatestTest
       dut.io.resident(0).terminalMask.expect("b0011".U)
       dut.io.traverseIssueEligible.expect("b01".U)
       dut.io.releaseIssueEligible.expect(0.U)
-      // Resume lanes 2/3: owner selection precedes the Control read, and no
-      // lane may publish until validation of the entire mask has completed.
-      dut.io.issueHeader.bits.activeLaneMask.poke("hc".U)
+      // Resume only lane 3. Both previous live owners must validate before
+      // lane 2 can be freed, and lane 3 cannot publish before that free write.
+      dut.io.issueHeader.bits.activeLaneMask.poke("h8".U)
       dut.io.issueHeader.valid.poke(true.B)
       dut.io.issueHeader.ready.expect(true.B)
       dut.clock.step()
       dut.io.issueHeader.valid.poke(false.B)
-      sendBeat(dut, RtIssueAddressKind.Pds, 1, 0x8008)
-      sendBeat(dut, RtIssueAddressKind.Private, 1, 0x1100, privateAddresses = true)
+      sendBeat(dut, RtIssueAddressKind.Pds, 1, 0x8008, laneValid = 2)
+      sendBeat(dut, RtIssueAddressKind.Private, 1, 0x1100,
+        privateAddresses = true, laneValid = 2)
       def controlFor(lane: Int): Unit = {
         dut.io.controlRead.laneId.poke(lane.U)
         dut.io.controlRead.privateSlotAddress.poke((0x1000 + lane * 128).U)
@@ -173,8 +175,34 @@ class RtHardOpFrontendAdmissionTest extends AnyFreeSpec with ChiselScalatestTest
         controlFor(lane)
         dut.clock.step()
       }
+
+      // The omitted lane's Free mutation is held stable under backpressure;
+      // resident disposition and retained-lane traversal stay uncommitted.
+      dut.io.controlWrite.ready.poke(false.B)
+      dut.io.controlRead.phase.poke(RtRequestPhase.Free)
+      dut.clock.step()
+      dut.io.controlReadIndex.expect(requestIndex(2).U)
+      controlFor(2)
+      dut.clock.step()
+      for (_ <- 0 until 4) {
+        dut.io.controlWrite.valid.expect(true.B)
+        dut.io.controlWrite.bits.requestControlIndex.expect(requestIndex(2).U)
+        dut.io.controlWrite.bits.control.phase.expect(RtRequestPhase.Free)
+        dut.io.controlWrite.bits.commitStateWriteEnable.expect(true.B)
+        dut.io.resident(0).currentTraverseValid.expect(false.B)
+        dut.io.resident(0).liveRequestMask.expect("b1100".U)
+        dut.io.resident(0).shrinkClosedMask.expect(0.U)
+        dut.io.resumeRequest.valid.expect(false.B)
+        dut.clock.step()
+      }
+      dut.io.controlWrite.ready.poke(true.B)
+      dut.clock.step()
       dut.io.resident(0).currentTraverseValid.expect(true.B)
-      for (lane <- 2 until 4) {
+      dut.io.resident(0).currentIssueMask.expect("b1000".U)
+      dut.io.resident(0).liveRequestMask.expect("b1000".U)
+      dut.io.resident(0).terminalMask.expect("b0011".U)
+      dut.io.resident(0).shrinkClosedMask.expect("b0100".U)
+      for (lane <- Seq(3)) {
         dut.io.resumeRequest.ready.poke(false.B)
         dut.io.resumeRequest.valid.expect(false.B)
         dut.clock.step()

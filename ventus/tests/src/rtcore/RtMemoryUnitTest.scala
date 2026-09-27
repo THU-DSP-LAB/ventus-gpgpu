@@ -205,6 +205,81 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
     }
   }
 
+  "a quiescent locator may be rebound while the retired logical response is held" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+
+      val firstId = enqueue(dut, 0x1000, owner = 3, destination = 1, fragments = 1)
+      acceptPhysical(dut)
+
+      // The backend handshake ends the physical transaction lifetime.  The
+      // logical response keeps an owned copy of all routing metadata while its
+      // consumer applies backpressure, so the locator is already quiescent.
+      dut.io.backendResponse.bits.localTransactionId.poke(firstId.U)
+      dut.io.backendResponse.bits.data.poke("h1111".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.io.backendResponse.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.outstandingMask.expect(0.U)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(3.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(1.U)
+      dut.io.logicalResponse.bits.data.expect("h1111".U)
+
+      // Reassign the now-free physical locator before the old logical response
+      // is consumed.  The held response must remain attributed to the old
+      // owner, independently of the new table contents.
+      val secondId = enqueue(dut, 0x1080, owner = 6, destination = 2, fragments = 2)
+      assert(secondId == firstId)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(3.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(1.U)
+      dut.io.logicalResponse.bits.data.expect("h1111".U)
+      acceptPhysical(dut)
+      dut.io.outstandingMask.expect(1.U)
+
+      // A response for the new lifetime cannot overwrite the old response.
+      // When the old response is finally accepted, the two Decoupled channels
+      // may transfer in the same cycle and the holding atomically changes owner.
+      dut.io.backendResponse.bits.localTransactionId.poke(secondId.U)
+      dut.io.backendResponse.bits.data.poke("h2222".U)
+      dut.io.backendResponse.valid.poke(true.B)
+      dut.io.backendResponse.ready.expect(false.B)
+      dut.clock.step(2)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(3.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(1.U)
+      dut.io.logicalResponse.bits.data.expect("h1111".U)
+      dut.io.outstandingMask.expect(1.U)
+
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.io.backendResponse.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.backendResponse.valid.poke(false.B)
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.logicalResponse.valid.expect(true.B)
+      dut.io.logicalResponse.bits.ownerRequestIndex.expect(6.U)
+      dut.io.logicalResponse.bits.destinationIndex.expect(2.U)
+      dut.io.logicalResponse.bits.data.expect("h2222".U)
+      dut.io.outstandingMask.expect(0.U)
+
+      dut.io.logicalResponse.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.logicalResponse.ready.poke(false.B)
+      dut.io.logicalResponse.valid.expect(false.B)
+
+      println("RT_QUIESCENT_REUSE_PROOF {\"schema\":\"ventus_quiescent_reuse_v1\"," +
+        "\"case\":\"memory_transaction_same_id_rebind_under_response_backpressure\"," +
+        "\"backend_handshake_retired_old_lifetime\":true," +
+        "\"same_id_rebound_after_retire\":true," +
+        "\"old_response_holding_stable\":true," +
+        "\"new_response_blocked_until_old_consume\":true," +
+        "\"new_response_routed_to_new_owner\":true," +
+        "\"outstanding_final\":0,\"protocol_closed\":true}")
+    }
+  }
+
   "one holding accepts consecutive packets and retains only metadata until reordered returns" in {
     test(new RtMemoryUnit(params)) { dut =>
       initialize(dut)

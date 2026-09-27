@@ -46,8 +46,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     val releaseIssueEligible = Output(UInt(params.warpCount.W))
   })
 
-  private val Seq(idle, collect, allocate, publish, resumeValidate, resumePublish,
-    releaseValidate) = Enum(7)
+  private val Seq(idle, collect, allocate, publish, resumeValidate, resumeShrink,
+    resumePublish, releaseValidate) = Enum(8)
   private val state = RegInit(idle)
   private val header = Reg(new RtHardOpIssueHeader(params))
   private val pdsAddress = Reg(Vec(params.laneCount, UInt(32.W)))
@@ -252,7 +252,10 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
           remainingMask := header.activeLaneMask
           state := allocate
         }.otherwise {
-          remainingMask := header.activeLaneMask
+          // Validate the entire previous live set before changing any owner.
+          // Selected lanes must remain paused and matching; omitted lanes must
+          // also be paused/quiescent before their Control rows can be freed.
+          remainingMask := residents(header.hardwareWarpId).liveRequestMask
           state := resumeValidate
         }
       }
@@ -267,7 +270,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   // The bound lane mapping is immutable during this admission window. Keep
   // the same owner throughout a backpressured resume publication.
   io.controlReadIndex := resumeReadIndex
-  when(state === resumeValidate || state === resumePublish) {
+  when(state === resumeValidate || state === resumeShrink || state === resumePublish) {
     when(!resumeReadPrepared) {
       resumeReadIndex := residents(safeHeaderWarp).laneRequestIndex(activeLane)
       resumeReadPrepared := true.B
@@ -345,12 +348,18 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     }
   }
 
-  private val resumeControlMatches =
+  private val resumeLaneSelected = header.activeLaneMask(activeLane)
+  private val resumeControlOwnerMatches =
     io.controlRead.hardwareWarpId === header.hardwareWarpId &&
       io.controlRead.laneId === activeLane &&
-      io.controlRead.privateSlotAddress === privateAddress(activeLane) &&
-      io.controlRead.phase === RtRequestPhase.PausedForSoftware &&
+      io.controlRead.phase === RtRequestPhase.PausedForSoftware
+  private val resumeSelectedBindingMatches =
+    io.controlRead.privateSlotAddress === privateAddress(activeLane) &&
       pdsAddress(activeLane) === residents(header.hardwareWarpId).softwarePdsAddress(activeLane)
+  private val resumeControlMatches = resumeControlOwnerMatches &&
+    (!resumeLaneSelected || resumeSelectedBindingMatches)
+  private val resumeOmittedMask =
+    residents(safeHeaderWarp).liveRequestMask & ~header.activeLaneMask
 
   when(state === resumeValidate && resumeReadPrepared) {
     assert(remainingMask.orR)
@@ -361,12 +370,53 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     }.otherwise {
       remainingMask := remainingMask.bitSet(activeLane, false.B)
       when(PopCount(remainingMask) === 1.U) {
+        when(resumeOmittedMask.orR) {
+          remainingMask := resumeOmittedMask
+          state := resumeShrink
+        }.otherwise {
+          remainingMask := header.activeLaneMask
+          residents(header.hardwareWarpId).currentTraverseValid := true.B
+          residents(header.hardwareWarpId).currentIssueMask := header.activeLaneMask
+          residents(header.hardwareWarpId).completedMask := 0.U
+          residents(header.hardwareWarpId).destinationVreg := header.destinationVreg
+          residents(header.hardwareWarpId).issuePc := header.issuePc
+          state := resumePublish
+        }
+      }
+    }
+  }
+
+  private val shrinkFreeControl = Wire(new RtRequestControlEntry(params.widths))
+  shrinkFreeControl := 0.U.asTypeOf(shrinkFreeControl)
+  shrinkFreeControl.phase := RtRequestPhase.Free
+
+  // No omitted row is freed until every lane in the previous live set has
+  // passed validation. While these writes serialize through the banked store,
+  // the frontend remains busy, so no allocator can observe a freed row before
+  // the resident disposition commit below makes the shrink visible.
+  when(state === resumeShrink && resumeReadPrepared) {
+    assert(remainingMask.orR)
+    assert(!resumeLaneSelected)
+    assert(resumeControlOwnerMatches,
+      "RT mask-shrink may release only a matching paused request")
+    driveControlWrite(activeLane, resumeReadIndex, shrinkFreeControl)
+    io.controlWrite.bits.commitStateWriteEnable := true.B
+    io.controlWrite.bits.commitState :=
+      0.U.asTypeOf(new RtRequestCommitState(params.widths))
+    when(io.controlWrite.fire) {
+      resumeReadPrepared := false.B
+      remainingMask := remainingMask.bitSet(activeLane, false.B)
+      when(PopCount(remainingMask) === 1.U) {
+        val warp = header.hardwareWarpId
+        val closed = resumeOmittedMask
         remainingMask := header.activeLaneMask
-        residents(header.hardwareWarpId).currentTraverseValid := true.B
-        residents(header.hardwareWarpId).currentIssueMask := header.activeLaneMask
-        residents(header.hardwareWarpId).completedMask := 0.U
-        residents(header.hardwareWarpId).destinationVreg := header.destinationVreg
-        residents(header.hardwareWarpId).issuePc := header.issuePc
+        residents(warp).liveRequestMask := header.activeLaneMask
+        residents(warp).shrinkClosedMask := residents(warp).shrinkClosedMask | closed
+        residents(warp).currentTraverseValid := true.B
+        residents(warp).currentIssueMask := header.activeLaneMask
+        residents(warp).completedMask := 0.U
+        residents(warp).destinationVreg := header.destinationVreg
+        residents(warp).issuePc := header.issuePc
         state := resumePublish
       }
     }
@@ -459,13 +509,16 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
       assert((record.currentIssueMask & ~record.originalBoundMask) === 0.U)
       assert((record.liveRequestMask & ~record.originalBoundMask) === 0.U)
       assert((record.terminalMask & ~record.originalBoundMask) === 0.U)
+      assert((record.shrinkClosedMask & ~record.originalBoundMask) === 0.U)
       assert((record.completedMask & ~record.currentIssueMask) === 0.U)
       assert((record.liveRequestMask & record.terminalMask) === 0.U)
-      assert((record.liveRequestMask | record.terminalMask) === record.originalBoundMask)
-      assert(record.terminalMask === (record.originalBoundMask & ~record.liveRequestMask))
+      assert((record.liveRequestMask & record.shrinkClosedMask) === 0.U)
+      assert((record.terminalMask & record.shrinkClosedMask) === 0.U)
+      assert((record.liveRequestMask | record.terminalMask | record.shrinkClosedMask) ===
+        record.originalBoundMask)
     }
     when(record.state === RtResidentState.TerminalResident) {
-      assert(record.terminalMask === record.originalBoundMask)
+      assert((record.terminalMask | record.shrinkClosedMask) === record.originalBoundMask)
       assert(record.liveRequestMask === 0.U)
       assert(!record.currentTraverseValid)
     }
