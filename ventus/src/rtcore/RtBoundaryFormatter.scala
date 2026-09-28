@@ -93,4 +93,14 @@ class RtBoundaryFormatter extends Module {
     io.facts.byteMask := ((BigInt(1) << 32) - 1).U
     io.facts.data := faultRecord
   }
+
+  // The original 64-byte trace-input prefix remains the public authority for
+  // the lifetime. Boundary publication is allowed to update only the selected
+  // result regions beginning at +0x60 (or the committed image at +0xc0).
+  // This assertion exists only in semantic-audit elaborations.
+  when(projection.kind =/= RtBoundaryProjectionKind.None) {
+    RtSemanticAuditScaffold.check(
+      io.facts.pdsAddress >= io.pdsBaseAddress + "h40".U,
+      "RT boundary publication overlaps immutable trace-input prefix")
+  }
 }

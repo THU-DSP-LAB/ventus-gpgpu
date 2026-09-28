@@ -1888,6 +1888,7 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
 
       println("RT_FOUNDATION_RESTORE {" +
         "\"schema\":\"ventus_foundation_restore_v1\"," +
+        "\"semantic_input_field_groups\":9,\"binding_field_groups\":9," +
         "\"admission_materialize\":1,\"instance_enter_derive\":2," +
         "\"instance_return_rebuild\":2,\"shader_return_resume\":2," +
         "\"multi_instance_reenter\":1,\"original_input_checks\":5," +

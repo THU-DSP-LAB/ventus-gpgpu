@@ -1232,6 +1232,29 @@ class RtInstanceUnit(params: RtCoreParams, latency: Int = 4)
     val fault = (numericFault && !noBlasWork) || headerMalformed || instanceEntryMalformed ||
       (!returning && !noBlasWork && blasBase(6, 0).orR) ||
       (returning && parentEdge =/= "hffffffff".U && parentEdge(6, 2).orR)
+
+    // A TLAS return rebuilds the world ray and TLAS identity directly from
+    // the request-matching immutable PDS prefix. Current hit/tmax remain in
+    // private state and are intentionally absent from this restore payload.
+    // These checks elaborate only with the removable semantic scaffold.
+    when(returning) {
+      for (axis <- 0 until 3) {
+        RtSemanticAuditScaffold.check(
+          returnPayload.worldOrigin(axis) ===
+            word(heldOperand.auxiliaryData, 0x20 + axis * 4),
+          "RT TLAS return changed original world origin")
+        RtSemanticAuditScaffold.check(
+          returnPayload.worldDirection(axis) ===
+            word(heldOperand.auxiliaryData, 0x30 + axis * 4),
+          "RT TLAS return changed original world direction")
+      }
+      RtSemanticAuditScaffold.check(
+        returnPayload.worldTmin === word(heldOperand.auxiliaryData, 0x2c),
+        "RT TLAS return changed original tmin")
+      RtSemanticAuditScaffold.check(
+        returnPayload.tlasBase === dword(heldOperand.auxiliaryData, 0x00),
+        "RT TLAS return changed original TLAS binding")
+    }
     heldResult.header.resultKind := Mux(fault, RtResultKind.FaultValue.U,
       Mux(noBlasWork, RtInstanceResultKind.NoBlasWorkValue.U,
         Mux(returning, RtInstanceResultKind.ReturnTlasValue.U,
