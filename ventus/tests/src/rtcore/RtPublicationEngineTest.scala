@@ -47,6 +47,26 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step()
       dut.io.boundaryPublication.valid.poke(false.B)
 
+      var blockedWait = 0
+      while (!dut.io.memoryRequest.valid.peek().litToBoolean && blockedWait < 10) {
+        dut.clock.step()
+        blockedWait += 1
+      }
+      dut.io.memoryRequest.valid.expect(true.B)
+      val heldBlock = dut.io.memoryRequest.bits.blockAddress.peek().litValue
+      val heldOwner = dut.io.memoryRequest.bits.ownerRequestIndex.peek().litValue
+      val heldSector = dut.io.memoryRequest.bits.destinationIndex.peek().litValue
+      val heldFragment = dut.io.memoryRequest.bits.fragmentValid.peek().litValue
+      val heldCycles = 4
+      for (_ <- 0 until heldCycles) {
+        dut.io.memoryRequest.valid.expect(true.B)
+        dut.io.memoryRequest.bits.blockAddress.expect(heldBlock.U)
+        dut.io.memoryRequest.bits.ownerRequestIndex.expect(heldOwner.U)
+        dut.io.memoryRequest.bits.destinationIndex.expect(heldSector.U)
+        dut.io.memoryRequest.bits.fragmentValid.expect(heldFragment.U)
+        dut.clock.step()
+      }
+
       val blocks = Seq(BigInt(0), BigInt("80", 16), BigInt("80", 16))
       val fragments = Seq(8, 1, 2)
       for (sector <- 0 until 3) {
@@ -84,6 +104,12 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
         dut.io.boundaryAck.ready.poke(false.B)
       }
       dut.io.protocolFault.valid.expect(false.B)
+      println("RT_FOUNDATION_BACKPRESSURE {" +
+        "\"schema\":\"ventus_foundation_backpressure_v1\"," +
+        "\"domain\":\"publication_response\",\"pending_sectors\":3," +
+        s"\"held_cycles\":$heldCycles," +
+        "\"request_stable\":true,\"partial_accept\":false," +
+        "\"owner_preserved\":true,\"final_resources_quiescent\":true}")
     }
   }
 

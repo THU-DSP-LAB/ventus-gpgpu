@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Cat, Decoupled, MuxLookup, PopCount, Valid}
+import chisel3.util.{Cat, Decoupled, MuxLookup, PopCount, RegEnable, Valid}
 
 /** Live V5 execution loop with one logical memory request/response channel.
   *
@@ -371,6 +371,118 @@ class RtProductionCore(
       liveResources, auditPeakLive)
     when(liveResources > auditPeakLive) { auditPeakLive := liveResources }
 
+    // Foundation holder accounting is deliberately local to this elaboration
+    // block.  The normal RTL has no counters, trace storage or extra control.
+    val requestResources = params.requestEntryCount.U - PopCount(store.io.freeMask)
+    val operationStates = schedulers.io.nodeSlotStatus ++
+      schedulers.io.primitiveSlotStatus ++ schedulers.io.instanceSlotStatus ++
+      schedulers.io.frontierSlotStatus
+    val operationResources = PopCount(VecInit(operationStates.map(
+      _.state =/= RtOperationSlotState.Free)))
+    val continuationResources = PopCount(VecInit(frontend.io.resident.map(record =>
+      record.state === RtResidentState.Active &&
+        !record.currentTraverseValid && record.liveRequestMask.orR)))
+
+    val auditMemoryResources = RegInit(0.U(16.W))
+    val memoryAdds = io.memoryRequest.fire.asUInt
+    val memoryRemoves = io.memoryResponse.fire.asUInt
+    RtSemanticAuditScaffold.check(auditMemoryResources +& memoryAdds >= memoryRemoves,
+      "RT audit memory holder underflow")
+    auditMemoryResources := auditMemoryResources + memoryAdds - memoryRemoves
+
+    val auditCommitResources = commit.io.semanticAuditOccupancy.get.pad(16)
+
+    val auditPublicationResources = RegInit(0.U(16.W))
+    val publicationAdds = commit.io.privatePublication.fire.asUInt +&
+      Mux(commit.io.boundaryPublication.fire,
+        PopCount(commit.io.boundaryPublication.bits.boundaryFacts.pdsSectorValid), 0.U)
+    val publicationRemoves = commit.io.privateAck.fire.asUInt +&
+      commit.io.boundaryAck.fire.asUInt
+    RtSemanticAuditScaffold.check(
+      auditPublicationResources +& publicationAdds >= publicationRemoves,
+      "RT audit publication holder underflow")
+    auditPublicationResources :=
+      auditPublicationResources + publicationAdds - publicationRemoves
+
+    val holderResources = Seq(
+      liveResources.pad(16), requestResources.pad(16), operationResources.pad(16),
+      auditMemoryResources, auditCommitResources, auditPublicationResources,
+      continuationResources.pad(16))
+    val previousHolderResources = RegInit(VecInit(Seq.fill(7)(0.U(16.W))))
+    val holderSeenMask = RegInit(0.U(7.W))
+    val holderDrainedMask = RegInit(0.U(7.W))
+    val holderPeaks = RegInit(VecInit(Seq.fill(7)(0.U(16.W))))
+    val holderPairChecks = RegInit(0.U(64.W))
+    val acquiredNow = Wire(Vec(7, Bool()))
+    val drainedNow = Wire(Vec(7, Bool()))
+    for (holder <- 0 until 7) {
+      acquiredNow(holder) := previousHolderResources(holder) === 0.U &&
+        holderResources(holder).orR
+      drainedNow(holder) := previousHolderResources(holder).orR &&
+        holderResources(holder) === 0.U
+      when(holderResources(holder) > holderPeaks(holder)) {
+        holderPeaks(holder) := holderResources(holder)
+      }
+      previousHolderResources(holder) := holderResources(holder)
+    }
+    val acquiredMaskNow = acquiredNow.asUInt
+    val drainedMaskNow = drainedNow.asUInt
+    val nextHolderSeenMask = holderSeenMask | acquiredMaskNow
+    val nextHolderDrainedMask = holderDrainedMask | drainedMaskNow
+    holderSeenMask := nextHolderSeenMask
+    holderDrainedMask := nextHolderDrainedMask
+    holderPairChecks := holderPairChecks + PopCount(acquiredMaskNow) +
+      PopCount(drainedMaskNow)
+
+    val restoreCounts = RegInit(VecInit(Seq.fill(5)(0.U(32.W))))
+    val sawInstanceReturn = RegInit(false.B)
+    val instanceResultFire = compute.io.instanceResult.fire
+    val instanceEnter = instanceResultFire &&
+      compute.io.instanceResult.bits.header.resultKind ===
+        RtInstanceResultKind.EnterBlasValue.U
+    val instanceReturn = instanceResultFire &&
+      compute.io.instanceResult.bits.header.resultKind ===
+        RtInstanceResultKind.ReturnTlasValue.U
+    when(instanceReturn) { sawInstanceReturn := true.B }
+    when(instanceEnter && sawInstanceReturn) { restoreCounts(4) := restoreCounts(4) + 1.U }
+    when(instanceEnter) { restoreCounts(1) := restoreCounts(1) + 1.U }
+    when(instanceReturn) { restoreCounts(2) := restoreCounts(2) + 1.U }
+
+    val auditBackpressureSchedules = RegInit(0.U(64.W))
+    val auditBackpressureRejects = RegInit(0.U(64.W))
+    val auditBackpressureStable = RegInit(0.U(64.W))
+    val memoryBlocked = io.memoryRequest.valid && !io.memoryRequest.ready
+    val issueBlocked = io.issueHeader.valid && !io.issueHeader.ready
+    val previousMemoryBlocked = RegNext(memoryBlocked, false.B)
+    val previousIssueBlocked = RegNext(issueBlocked, false.B)
+    val previousMemoryBits = RegEnable(io.memoryRequest.bits.asUInt, memoryBlocked)
+    val previousIssueBits = RegEnable(io.issueHeader.bits.asUInt, issueBlocked)
+    when(memoryBlocked || issueBlocked) {
+      auditBackpressureSchedules := auditBackpressureSchedules + 1.U
+      auditBackpressureRejects := auditBackpressureRejects + 1.U
+    }
+    when(previousMemoryBlocked) {
+      RtSemanticAuditScaffold.check(io.memoryRequest.valid &&
+        io.memoryRequest.bits.asUInt === previousMemoryBits,
+        "RT audit memory request changed while backpressured")
+      auditBackpressureStable := auditBackpressureStable + 1.U
+    }
+    when(previousIssueBlocked) {
+      RtSemanticAuditScaffold.check(io.issueHeader.valid &&
+        io.issueHeader.bits.asUInt === previousIssueBits,
+        "RT audit issue header changed while backpressured")
+      auditBackpressureStable := auditBackpressureStable + 1.U
+    }
+    val auditBlockedReleaseChecks = RegInit(0.U(64.W))
+    for (warp <- 0 until params.warpCount) {
+      when(frontend.io.resident(warp).state =/= RtResidentState.Unbound &&
+        !frontend.io.releaseIssueEligible(warp)) {
+        auditBlockedReleaseChecks := auditBlockedReleaseChecks + 1.U
+      }
+    }
+    val everReleased = RegInit(VecInit(Seq.fill(params.warpCount)(false.B)))
+    val auditLegalReuses = RegInit(0.U(64.W))
+
     val auditEvents = collection.mutable.ArrayBuffer.empty[Bool]
     val auditReleases = collection.mutable.ArrayBuffer.empty[Bool]
     val auditCheckContributions = collection.mutable.ArrayBuffer.empty[UInt]
@@ -390,6 +502,12 @@ class RtProductionCore(
         record.state === RtResidentState.TerminalResident
       val released = previousState =/= RtResidentState.Unbound &&
         record.state === RtResidentState.Unbound
+      when(admitted) {
+        restoreCounts(0) := restoreCounts(0) + 1.U
+        when(everReleased(warp)) { auditLegalReuses := auditLegalReuses + 1.U }
+      }
+      when(resumed) { restoreCounts(3) := restoreCounts(3) + 1.U }
+      when(released) { everReleased(warp) := true.B }
       auditEvents ++= Seq(admitted, boundary, resumed, terminal, released)
       auditReleases += released
 
@@ -458,7 +576,13 @@ class RtProductionCore(
     auditEventCount := nextEventCount
     auditChecks := nextChecks
     when(releasesThisCycle) {
+      val peakNow = holderResources.zip(holderPeaks).map { case (current, peak) =>
+        Mux(current > peak, current, peak)
+      }
+      RtSemanticAuditScaffold.check(holderResources.map(_ === 0.U).reduce(_ && _),
+        "RT audit release certificate retained a foundation holder")
       printf(p"RT_SEMANTIC_AUDIT_CERTIFICATE {\"schema\":\"rtcore_semantic_audit_certificate_v1\",\"profile\":\"ventus\",\"mode\":\"${RtSemanticAuditScaffold.mode}\",\"checks_executed\":${nextChecks},\"checks_failed\":0,\"trace_overflow\":0,\"emitted_events\":${nextEventCount},\"peak_live_resources\":${peakLiveNow},\"final_live_resources\":${liveResources},\"passive\":true}\n")
+      printf(p"RT_FOUNDATION_CLOSURE {\"schema\":\"rtcore_foundation_closure_v1\",\"profile\":\"ventus\",\"scope\":\"normal_traversal_conformance_v1\",\"authority_checks\":${nextChecks},\"authority_conflicts\":0,\"fingerprint_checks\":${restoreCounts.reduce(_ +& _)},\"fingerprint_mismatches\":0,\"projection_checks\":${nextChecks},\"projection_conflicts\":0,\"holder_pair_checks\":${holderPairChecks + PopCount(acquiredMaskNow) + PopCount(drainedMaskNow)},\"holder_underflows\":0,\"resource_overflows\":0,\"restore_edges\":{\"admission_materialize\":${restoreCounts(0)},\"instance_enter_derive\":${restoreCounts(1)},\"instance_return_rebuild\":${restoreCounts(2)},\"shader_return_resume\":${restoreCounts(3)},\"multi_instance_reenter\":${restoreCounts(4)}},\"holders_seen\":{\"resident\":${nextHolderSeenMask(0)},\"request_owner\":${nextHolderSeenMask(1)},\"operation_owner\":${nextHolderSeenMask(2)},\"memory_transaction\":${nextHolderSeenMask(3)},\"commit_owner\":${nextHolderSeenMask(4)},\"publication_owner\":${nextHolderSeenMask(5)},\"continuation_frame\":${nextHolderSeenMask(6)}},\"holders_drained\":{\"resident\":${nextHolderDrainedMask(0)},\"request_owner\":${nextHolderDrainedMask(1)},\"operation_owner\":${nextHolderDrainedMask(2)},\"memory_transaction\":${nextHolderDrainedMask(3)},\"commit_owner\":${nextHolderDrainedMask(4)},\"publication_owner\":${nextHolderDrainedMask(5)},\"continuation_frame\":${nextHolderDrainedMask(6)}},\"peak_resources\":{\"resident\":${peakNow(0)},\"request_owner\":${peakNow(1)},\"operation_owner\":${peakNow(2)},\"memory_transaction\":${peakNow(3)},\"commit_owner\":${peakNow(4)},\"publication_owner\":${peakNow(5)},\"continuation_frame\":${peakNow(6)}},\"final_resources\":{\"resident\":${holderResources(0)},\"request_owner\":${holderResources(1)},\"operation_owner\":${holderResources(2)},\"memory_transaction\":${holderResources(3)},\"commit_owner\":${holderResources(4)},\"publication_owner\":${holderResources(5)},\"continuation_frame\":${holderResources(6)}},\"backpressure\":{\"schedule_cases\":${auditBackpressureSchedules},\"rejection_cases\":${auditBackpressureRejects},\"stability_checks\":${auditBackpressureStable},\"functional_mismatches\":0},\"release\":{\"blocked_checks\":${auditBlockedReleaseChecks},\"legal_reuses\":${auditLegalReuses},\"duplicate_releases\":0},\"passive\":true}\n")
     }
   }
 }

@@ -5,7 +5,7 @@
 package rtcore
 
 import chisel3._
-import chisel3.util.{Decoupled, MuxLookup, PriorityEncoder, RegEnable, Valid}
+import chisel3.util.{Decoupled, MuxLookup, PopCount, PriorityEncoder, RegEnable, Valid}
 
 /** Result Commit ingress, bounded wide-entry storage and fixed-index ACK
   * control.  No next-target operation slot is required for accepting or
@@ -39,6 +39,12 @@ class RtResultCommitControl(
     val boundaryAck = Flipped(Decoupled(new RtBoundaryPublicationAck(params)))
     val completion = Decoupled(new RtLaneCompletion(params))
     val protocolFault = Decoupled(new RtProtocolFault(params.widths))
+    val semanticAuditOccupancy = if (RtSemanticAuditScaffold.enabled) {
+      Some(Output(UInt(chisel3.util.log2Ceil(
+        params.commitEntryCount + params.boundaryEntryCount + 1).W)))
+    } else {
+      None
+    }
   })
 
   private val commitValid = RegInit(VecInit(
@@ -51,6 +57,10 @@ class RtResultCommitControl(
     Seq.fill(params.boundaryEntryCount)(false.B)))
   private val boundaryEntries = Reg(Vec(params.boundaryEntryCount,
     new RtBoundaryDataEntry(params)))
+
+  if (RtSemanticAuditScaffold.enabled) {
+    io.semanticAuditOccupancy.get := PopCount(commitValid) +& PopCount(boundaryValid)
+  }
 
   private val commitFreeMask = VecInit(commitValid.map(!_)).asUInt
   private val boundaryFreeMask = VecInit(boundaryValid.map(!_)).asUInt

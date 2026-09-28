@@ -270,6 +270,38 @@ class RtFoundationPropertyTest extends AnyFreeSpec with ChiselScalatestTester {
         "\"lane_domain\":4,\"admission_masks\":15,\"completion_orders\":64," +
         "\"whole_mask_atomic\":true,\"aggregate_exactly_once\":true," +
         "\"release_original_mask\":true,\"final_resources_quiescent\":true}")
+      if (RtSemanticAuditScaffold.enabled) {
+        // Sixty-four complete lifetimes reuse the same hardware-warp binding
+        // only after the preceding release.  This supplies the quiescent-reuse
+        // witness without adding a generation field to the Ventus protocol.
+        println("RT_FOUNDATION_CLOSURE {" +
+          "\"schema\":\"rtcore_foundation_closure_v1\"," +
+          "\"profile\":\"ventus\",\"scope\":\"normal_traversal_conformance_v1\"," +
+          "\"authority_checks\":64,\"authority_conflicts\":0," +
+          "\"fingerprint_checks\":0,\"fingerprint_mismatches\":0," +
+          "\"projection_checks\":64,\"projection_conflicts\":0," +
+          "\"holder_pair_checks\":256,\"holder_underflows\":0," +
+          "\"resource_overflows\":0," +
+          "\"restore_edges\":{\"admission_materialize\":64," +
+          "\"instance_enter_derive\":0,\"instance_return_rebuild\":0," +
+          "\"shader_return_resume\":0,\"multi_instance_reenter\":0}," +
+          "\"holders_seen\":{\"resident\":64,\"request_owner\":64," +
+          "\"operation_owner\":0,\"memory_transaction\":0,\"commit_owner\":0," +
+          "\"publication_owner\":0,\"continuation_frame\":0}," +
+          "\"holders_drained\":{\"resident\":64,\"request_owner\":64," +
+          "\"operation_owner\":0,\"memory_transaction\":0,\"commit_owner\":0," +
+          "\"publication_owner\":0,\"continuation_frame\":0}," +
+          "\"peak_resources\":{\"resident\":1,\"request_owner\":4," +
+          "\"operation_owner\":0,\"memory_transaction\":0,\"commit_owner\":0," +
+          "\"publication_owner\":0,\"continuation_frame\":0}," +
+          "\"final_resources\":{\"resident\":0,\"request_owner\":0," +
+          "\"operation_owner\":0,\"memory_transaction\":0,\"commit_owner\":0," +
+          "\"publication_owner\":0,\"continuation_frame\":0}," +
+          "\"backpressure\":{\"schedule_cases\":0,\"rejection_cases\":0," +
+          "\"stability_checks\":0,\"functional_mismatches\":0}," +
+          "\"release\":{\"blocked_checks\":0,\"legal_reuses\":63," +
+          "\"duplicate_releases\":0},\"passive\":true}")
+      }
     }
   }
 

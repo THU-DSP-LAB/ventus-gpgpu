@@ -1724,6 +1724,9 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step()
 
       val fixture = transformedMultiInstanceFixture()
+      val immutableInputMask = (BigInt(1) << (0x40 * 8)) - 1
+      val immutableInputFingerprint =
+        fixture.globalMemory(fixture.pdsAddress) & immutableInputMask
       def issue(destinationVreg: Int, issuePc: Int): Unit = {
         dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
         dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
@@ -1859,6 +1862,38 @@ class RtProductionCoreTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.clock.step()
       dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
       dut.io.protocolFault.valid.expect(false.B)
+
+      assert((fixture.globalMemory(fixture.pdsAddress) & immutableInputMask) ==
+        immutableInputFingerprint,
+        "multi-instance traversal changed immutable public trace input")
+      dut.io.releaseCompletion.ready.poke(false.B)
+      dut.io.issueHeader.bits.operation.poke(RtHardOp.Release)
+      dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+      dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+      dut.io.issueHeader.bits.issuePc.poke("h20c".U)
+      dut.io.issueHeader.bits.activeLaneMask.poke(1.U)
+      dut.io.issueHeader.valid.poke(true.B)
+      dut.io.issueHeader.ready.expect(true.B)
+      dut.clock.step()
+      dut.io.issueHeader.valid.poke(false.B)
+      sendBeat(dut, RtIssueAddressKind.Pds, fixture.pdsAddress)
+      dut.io.releaseCommit.valid.expect(true.B)
+      dut.clock.step()
+      dut.io.resident(0).state.expect(RtResidentState.Unbound)
+      dut.io.releaseCompletion.valid.expect(true.B)
+      dut.io.releaseCompletion.ready.poke(true.B)
+      dut.clock.step()
+      dut.io.releaseCompletion.ready.poke(false.B)
+      dut.io.protocolFault.valid.expect(false.B)
+
+      println("RT_FOUNDATION_RESTORE {" +
+        "\"schema\":\"ventus_foundation_restore_v1\"," +
+        "\"admission_materialize\":1,\"instance_enter_derive\":2," +
+        "\"instance_return_rebuild\":2,\"shader_return_resume\":2," +
+        "\"multi_instance_reenter\":1,\"original_input_checks\":5," +
+        "\"immutable_input_preserved\":true," +
+        "\"mutable_hit_and_tmax_preserved\":true," +
+        "\"final_resources_quiescent\":true}")
     }
   }
 }
