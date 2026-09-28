@@ -96,7 +96,7 @@ class RtMemoryUnit(params: RtMemoryUnitParams) extends Module {
     entries(requestBits.localTransactionId).dispatched := true.B
   }
   when(io.logicalRequest.fire) {
-    assert(!entries(allocationId).valid,
+    RtSemanticAuditScaffold.check(!entries(allocationId).valid,
       "RT memory transaction ID must be quiescent before reassignment")
     requestValid := true.B
     requestBits.accessKind := io.logicalRequest.bits.accessKind
@@ -116,9 +116,9 @@ class RtMemoryUnit(params: RtMemoryUnitParams) extends Module {
     entries(allocationId).fragmentValid := io.logicalRequest.bits.fragmentValid
     entries(allocationId).isWrite := io.logicalRequest.bits.isWrite
 
-    assert(io.logicalRequest.bits.blockAddress(6, 0) === 0.U,
+    RtSemanticAuditScaffold.check(io.logicalRequest.bits.blockAddress(6, 0) === 0.U,
       "RT memory packet must use a 128-byte-aligned block address")
-    assert(io.logicalRequest.bits.fragmentValid.orR,
+    RtSemanticAuditScaffold.check(io.logicalRequest.bits.fragmentValid.orR,
       "RT memory packet must contain at least one 32-byte fragment")
   }
 
@@ -136,6 +136,8 @@ class RtMemoryUnit(params: RtMemoryUnitParams) extends Module {
 
   io.backendResponse.ready := (!responseValid || io.logicalResponse.ready) && !faultValid
   when(io.backendResponse.fire) {
+    RtSemanticAuditScaffold.check(responseMatches,
+      "RT audit observed a backend response without an accepted outstanding owner")
     when(responseMatches) {
       responseValid := true.B
       responseBits.data := io.backendResponse.bits.data

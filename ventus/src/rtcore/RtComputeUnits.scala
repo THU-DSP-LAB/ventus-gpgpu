@@ -727,7 +727,7 @@ class RtPrimitiveUnit(params: RtCoreParams, latency: Int = 4)
     }
   }
   when(state === drain && valueReady(UScaled) && valueReady(VScaled) && valueReady(TScaled)) {
-    assert(reciprocalComplete)
+    RtSemanticAuditScaffold.check(reciprocalComplete)
     state := sumUV
   }
   when(state === sumUV) {

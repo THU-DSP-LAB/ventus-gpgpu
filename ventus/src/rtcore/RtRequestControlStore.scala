@@ -84,7 +84,7 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
     })
     io.controlRead(port) := Mux(readInRange, bankControl, emptyControl)
     io.commitStateRead(port) := Mux(readInRange, bankCommitState, emptyCommitState)
-    assert(readInRange, "RT request-control read index is out of range")
+    RtSemanticAuditScaffold.check(readInRange, "RT request-control read index is out of range")
   }
 
   io.bankFreeMask := freeSidecars
@@ -103,8 +103,8 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
     row <- 0 until params.entriesPerBank
   } {
     val targetReady = VecInit((0 until 4).map(target => readySidecars(target)(bank)(row)))
-    assert(PopCount(targetReady) <= 1.U, "RT request may be projected ready for at most one target")
-    assert(!(freeSidecars(bank)(row) && targetReady.asUInt.orR),
+    RtSemanticAuditScaffold.check(PopCount(targetReady) <= 1.U, "RT request may be projected ready for at most one target")
+    RtSemanticAuditScaffold.check(!(freeSidecars(bank)(row) && targetReady.asUInt.orR),
       "RT request cannot be both free and target-ready")
   }
 
@@ -113,16 +113,16 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
     val stack = RtStackControl.unpack(write.bits.control.stackControl)
 
     when(write.valid) {
-      assert(writeIndex < params.entryCount.U, "RT request-control write index is out of range")
+      RtSemanticAuditScaffold.check(writeIndex < params.entryCount.U, "RT request-control write index is out of range")
       when(!write.bits.executeOnly) {
-        assert(RtRequestPhase.isLegal(write.bits.control.phase), "RT request phase is reserved")
-        assert(stack.reservedZero === 0.U, "RT stack-control reserved bits must remain zero")
-        assert(stack.stackCount <= 6.U, "RT stack count exceeds the six-slot frontier")
+        RtSemanticAuditScaffold.check(RtRequestPhase.isLegal(write.bits.control.phase), "RT request phase is reserved")
+        RtSemanticAuditScaffold.check(stack.reservedZero === 0.U, "RT stack-control reserved bits must remain zero")
+        RtSemanticAuditScaffold.check(stack.stackCount <= 6.U, "RT stack count exceeds the six-slot frontier")
         when(stack.stackCount =/= 0.U) {
-          assert(stack.stackTopPtr < 6.U, "RT stack top points outside the six-slot frontier")
+          RtSemanticAuditScaffold.check(stack.stackTopPtr < 6.U, "RT stack top points outside the six-slot frontier")
         }
         when(stack.currentEntryValid) {
-          assert(stack.currentEntrySlot < 6.U, "RT current entry points outside the six-slot frontier")
+          RtSemanticAuditScaffold.check(stack.currentEntrySlot < 6.U, "RT current entry points outside the six-slot frontier")
         }
       }
     }
@@ -140,9 +140,9 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
       val nextPhase = Mux(write.bits.executeOnly,
         RtRequestPhase.Executing, write.bits.control.phase)
       when(write.bits.executeOnly) {
-        assert(controlBanks(selectedBank)(writeRow).phase === RtRequestPhase.Queued,
+        RtSemanticAuditScaffold.check(controlBanks(selectedBank)(writeRow).phase === RtRequestPhase.Queued,
           "RT execute-only update must consume a QUEUED owner")
-        assert(!write.bits.commitStateWriteEnable,
+        RtSemanticAuditScaffold.check(!write.bits.commitStateWriteEnable,
           "RT execute-only update cannot overwrite commit state")
         controlBanks(selectedBank)(writeRow).phase := RtRequestPhase.Executing
       }.otherwise {
@@ -169,12 +169,12 @@ class RtRequestControlStore(params: RtRequestControlStoreParams) extends Module 
   for (bank <- 0 until params.bankCount) {
     validateWrite(io.bankWrite(bank))
     when(io.bankWrite(bank).valid) {
-      assert(bankIndex(io.bankWrite(bank).bits.requestControlIndex) === bank.U,
+      RtSemanticAuditScaffold.check(bankIndex(io.bankWrite(bank).bits.requestControlIndex) === bank.U,
         "RT bank write was presented to the wrong physical bank")
     }
     val legacySelectsBank = io.write.valid &&
       bankIndex(io.write.bits.requestControlIndex) === bank.U
-    assert(!(legacySelectsBank && io.bankWrite(bank).valid),
+    RtSemanticAuditScaffold.check(!(legacySelectsBank && io.bankWrite(bank).valid),
       "RT request-control bank accepts at most one write per cycle")
 
     when(io.bankWrite(bank).valid) {

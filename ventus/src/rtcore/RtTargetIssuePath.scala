@@ -116,20 +116,20 @@ class RtTargetIssuePath(params: RtTargetIssuePathParams) extends Module {
   io.reservedSlotIndex := slots.io.reservedSlotIndex
 
   when(prepareStage =/= 0.U) {
-    assert(requestSelector.io.issue.valid && selectedOwner === requestSelector.io.issue.bits,
+    RtSemanticAuditScaffold.check(requestSelector.io.issue.valid && selectedOwner === requestSelector.io.issue.bits,
       "RT selected owner must remain held until atomic issue")
-    assert(io.requestControl.phase === RtRequestPhase.Ready)
-    assert(io.requestControl.target === params.target.U(RtTarget.width.W))
+    RtSemanticAuditScaffold.check(io.requestControl.phase === RtRequestPhase.Ready)
+    RtSemanticAuditScaffold.check(io.requestControl.target === params.target.U(RtTarget.width.W))
     if (params.popFrontierOnIssue) {
-      assert(oldStack.stackCount =/= 0.U)
-      assert(!oldStack.currentEntryValid)
+      RtSemanticAuditScaffold.check(oldStack.stackCount =/= 0.U)
+      RtSemanticAuditScaffold.check(!oldStack.currentEntryValid)
     }
   }
   when(proposalValid) {
     // Ready phase is exclusively owned by this target; a concurrent mutation
     // would invalidate the prepared snapshot and is a contract violation.
-    assert(proposal.requestControlIndex === requestSelector.io.issue.bits)
-    assert(nextControl.asUInt === proposal.control.asUInt,
+    RtSemanticAuditScaffold.check(proposal.requestControlIndex === requestSelector.io.issue.bits)
+    RtSemanticAuditScaffold.check(nextControl.asUInt === proposal.control.asUInt,
       "RT prepared issue must not commit a stale Control snapshot")
   }
 

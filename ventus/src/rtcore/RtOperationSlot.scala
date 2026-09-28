@@ -122,7 +122,7 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
   io.faultResult.bits.faultClass := slot.faultClass
 
   when(io.reserve.fire) {
-    assert((io.reserve.bits.privateIssuedMask & ~io.reserve.bits.privateRequiredMask) === 0.U)
+    RtSemanticAuditScaffold.check((io.reserve.bits.privateIssuedMask & ~io.reserve.bits.privateRequiredMask) === 0.U)
     slot.state := RtOperationSlotState.ReservedCollecting
     slot.ownerRequestIndex := io.reserve.bits.ownerRequestIndex
     slot.privateRequiredMask := io.reserve.bits.privateRequiredMask
@@ -136,31 +136,31 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
   }
 
   when(io.progress.fire) {
-    assert(
+    RtSemanticAuditScaffold.check(
       (io.progress.bits.privateIssuedMask & slot.privateIssuedMask) === 0.U,
       "RT private fragments cannot be issued twice"
     )
-    assert(
+    RtSemanticAuditScaffold.check(
       (io.progress.bits.globalIssuedMask & slot.globalIssuedMask) === 0.U,
       "RT global fragments cannot be issued twice"
     )
-    assert(
+    RtSemanticAuditScaffold.check(
       (io.progress.bits.privateReceivedMask & slot.privateReceivedMask) === 0.U,
       "RT private fragments cannot respond twice"
     )
-    assert(
+    RtSemanticAuditScaffold.check(
       (io.progress.bits.globalReceivedMask & slot.globalReceivedMask) === 0.U,
       "RT global fragments cannot respond twice"
     )
-    assert(
+    RtSemanticAuditScaffold.check(
       (nextPrivateIssued & ~slot.privateRequiredMask) === 0.U,
       "RT private issue mask exceeds the required mask"
     )
-    assert(
+    RtSemanticAuditScaffold.check(
       (nextGlobalIssued & ~slot.globalRequiredMask) === 0.U,
       "RT global issue mask exceeds the required mask"
     )
-    assert(
+    RtSemanticAuditScaffold.checkPrintable(
       (nextPrivateReceived & ~nextPrivateIssued) === 0.U,
       p"RT private response has no accepted request owner: " +
         p"owner=${slot.ownerRequestIndex} required=0x${Hexadecimal(slot.privateRequiredMask)} " +
@@ -169,7 +169,7 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
         p"receivedOld=0x${Hexadecimal(slot.privateReceivedMask)} " +
         p"receivedEvent=0x${Hexadecimal(io.progress.bits.privateReceivedMask)}"
     )
-    assert(
+    RtSemanticAuditScaffold.checkPrintable(
       (nextGlobalReceived & ~nextGlobalIssued) === 0.U,
       p"RT global response has no accepted request owner: " +
         p"owner=${slot.ownerRequestIndex} required=0x${Hexadecimal(slot.globalRequiredMask)} " +
@@ -179,8 +179,8 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
         p"receivedEvent=0x${Hexadecimal(io.progress.bits.globalReceivedMask)}"
     )
     when(slot.accessFault) {
-      assert(io.progress.bits.privateIssuedMask === 0.U)
-      assert(io.progress.bits.globalIssuedMask === 0.U)
+      RtSemanticAuditScaffold.check(io.progress.bits.privateIssuedMask === 0.U)
+      RtSemanticAuditScaffold.check(io.progress.bits.globalIssuedMask === 0.U)
     }
 
     slot.privateIssuedMask := nextPrivateIssued
@@ -201,5 +201,5 @@ class RtOperationSlotControl(widths: RtV5BundleWidths) extends Module {
     slot.state := RtOperationSlotState.Free
   }
 
-  assert(!(io.unitIssue.valid && io.faultResult.valid))
+  RtSemanticAuditScaffold.check(!(io.unitIssue.valid && io.faultResult.valid))
 }

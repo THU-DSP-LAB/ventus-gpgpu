@@ -301,6 +301,8 @@ class RtResultCommitControl(
       io.privateAck.valid && io.privateAck.ready,
       io.boundaryAck.valid && io.boundaryAck.ready)
     when(invalidAckFire) {
+      RtSemanticAuditScaffold.check(false.B,
+        "RT audit observed an ACK outside its pending identity, mask or phase")
       prepareStage := 0.U
       fault := 0.U.asTypeOf(fault)
       fault.cause := "h08".U
@@ -310,30 +312,30 @@ class RtResultCommitControl(
 
   when(io.controlWrite.fire) {
     prepareStage := 0.U
-    assert(Mux(actionFinalize, finalIndex,
+    RtSemanticAuditScaffold.check(Mux(actionFinalize, finalIndex,
       Mux(actionAck, ackOwner, selectedIngress.header.requestControlIndex)) === heldOwner,
       "RT Commit prepared action changed owner before acceptance")
     when(actionIngress) {
       val owner = heldOwner
-      assert((selectedResume &&
+      RtSemanticAuditScaffold.check((selectedResume &&
         io.controlRead.phase === RtRequestPhase.PausedForSoftware) ||
         (!selectedResume && (io.controlRead.phase === RtRequestPhase.Executing ||
         (io.controlRead.phase === RtRequestPhase.OperandWait &&
           selectedIngress.header.resultKind === RtResultKind.FaultValue.U))))
-      assert(RtResultKind.isLegalOffer(
+      RtSemanticAuditScaffold.check(RtResultKind.isLegalOffer(
         selectedIngress.header.producerKind,
         selectedIngress.header.resultKind,
         selectedIngress.header.transitionKind))
-      assert(RtPrivateUpdateKind.isLegal(selectedIngress.header.privateUpdateKind))
+      RtSemanticAuditScaffold.check(RtPrivateUpdateKind.isLegal(selectedIngress.header.privateUpdateKind))
       when(needsPrivate(selectedIngress)) {
-        assert(!commitValid(preparedCommitIndex))
+        RtSemanticAuditScaffold.check(!commitValid(preparedCommitIndex))
         commitValid(preparedCommitIndex) := true.B
         commitEntries(preparedCommitIndex).ownerRequestIndex := owner
         commitEntries(preparedCommitIndex).privateSlotAddress := io.controlRead.privateSlotAddress
         commitEntries(preparedCommitIndex).privateDelta := selectedIngress.privateDelta
       }
       when(needsBoundary(selectedIngress)) {
-        assert(!boundaryValid(preparedBoundaryIndex))
+        RtSemanticAuditScaffold.check(!boundaryValid(preparedBoundaryIndex))
         boundaryValid(preparedBoundaryIndex) := true.B
         boundaryArmed(preparedBoundaryIndex) := false.B
         boundaryEntries(preparedBoundaryIndex).ownerRequestIndex := owner
@@ -352,7 +354,7 @@ class RtResultCommitControl(
     }.elsewhen(actionFinalize) {
       controlReadyMask := controlReadyMask.bitSet(heldOwner, false.B)
       when(stageBoundary) {
-        assert(boundaryValid(boundaryIndex) && !boundaryArmed(boundaryIndex),
+        RtSemanticAuditScaffold.check(boundaryValid(boundaryIndex) && !boundaryArmed(boundaryIndex),
           "RT boundary entry must remain reserved until private commit completes")
         boundaryArmed(boundaryIndex) := true.B
       }
@@ -360,9 +362,9 @@ class RtResultCommitControl(
   }
 
   when(actionFinalize) {
-    assert(io.controlRead.phase === RtRequestPhase.CommitWait ||
+    RtSemanticAuditScaffold.check(io.controlRead.phase === RtRequestPhase.CommitWait ||
       io.controlRead.phase === RtRequestPhase.BoundaryWait)
-    assert(Mux(io.controlRead.phase === RtRequestPhase.CommitWait,
+    RtSemanticAuditScaffold.check(Mux(io.controlRead.phase === RtRequestPhase.CommitWait,
       finalCommit.privateAckPendingMask === 0.U,
       finalCommit.publicAckPendingMask === 0.U))
   }

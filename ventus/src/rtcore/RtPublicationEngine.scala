@@ -112,6 +112,8 @@ class RtPublicationEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
       privateResponse.bits.ownerRequestIndex === privateOwner &&
       privateResponse.bits.fragmentValid === privateFragments &&
       !privateResponse.bits.accessFault
+    RtSemanticAuditScaffold.check(responseOkay,
+      "RT audit observed a private write ACK with mismatched identity or fragments")
     when(responseOkay) {
       privateAckQueue.io.enq.valid := true.B
       privateAckQueue.io.enq.bits.ownerRequestIndex := privateOwner
@@ -171,6 +173,8 @@ class RtPublicationEngine(params: RtCoreParams, destinationIndexBits: Int = 5)
       boundaryResponse.bits.destinationIndex === activeBoundarySector &&
       boundaryResponse.bits.fragmentValid === (1.U(4.W) << expectedFragment)(3, 0) &&
       !boundaryResponse.bits.accessFault
+    RtSemanticAuditScaffold.check(responseOkay,
+      "RT audit observed a boundary write ACK with mismatched owner, sector or fragment")
     when(responseOkay) {
       val sectorMask = (1.U(6.W) << activeBoundarySector)(5, 0)
       boundaryAckQueue.io.enq.valid := true.B

@@ -181,13 +181,13 @@ class RtNodeSimpleAdapter(params: RtCoreParams) extends Module {
   }
 
   when(io.result.valid) {
-    assert(kind =/= RtNodeResultKind.MultiChildValue.U,
+    RtSemanticAuditScaffold.check(kind =/= RtNodeResultKind.MultiChildValue.U,
       "NODE_MULTI_CHILD must enter the shared Complex Stack Unit")
     when(kind === RtNodeResultKind.NoChildValue.U) {
-      assert(result.payload.childCount === 0.U && result.payload.childValidMask === 0.U)
+      RtSemanticAuditScaffold.check(result.payload.childCount === 0.U && result.payload.childValidMask === 0.U)
     }
     when(kind === RtNodeResultKind.SingleChildValue.U) {
-      assert(result.payload.childCount === 1.U && result.payload.childValidMask === 1.U)
+      RtSemanticAuditScaffold.check(result.payload.childCount === 1.U && result.payload.childValidMask === 1.U)
     }
   }
   io.offer.valid := io.result.valid
@@ -281,7 +281,7 @@ class RtInstanceSimpleAdapter(params: RtCoreParams) extends Module {
       result.header.producerKind, kind, Cat("h09".U(8.W), 0.U(96.W)))
   }
   when(io.result.valid) {
-    assert(kind =/= RtInstanceResultKind.EnterBlasValue.U &&
+    RtSemanticAuditScaffold.check(kind =/= RtInstanceResultKind.EnterBlasValue.U &&
       kind =/= RtInstanceResultKind.ReturnTlasValue.U,
       "Instance enter/return must enter the shared Complex Stack Unit")
   }

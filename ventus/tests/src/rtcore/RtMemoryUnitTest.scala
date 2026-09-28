@@ -348,4 +348,86 @@ class RtMemoryUnitTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.outstandingMask.expect(1.U)
     }
   }
+
+  "all four-way response orders preserve destination identity and ACK role" in {
+    test(new RtMemoryUnit(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+      val destinationKinds = Seq(
+        RtMemDestinationKind.Operand,
+        RtMemDestinationKind.PrivateCommit,
+        RtMemDestinationKind.Boundary,
+        RtMemDestinationKind.Resume)
+      val operandRoles = Seq(
+        RtMemOperandRole.Scene,
+        RtMemOperandRole.RayState,
+        RtMemOperandRole.Auxiliary,
+        RtMemOperandRole.ResumeS3)
+      val writeKinds = Set(1, 2)
+      var permutations = 0
+
+      for (order <- (0 until 4).permutations) {
+        val transactionIds = collection.mutable.ArrayBuffer.empty[BigInt]
+        dut.io.backendRequest.ready.poke(true.B)
+        dut.io.logicalRequest.valid.poke(true.B)
+        for (index <- 0 until 4) {
+          dut.io.logicalRequest.bits.accessKind.poke((index & 1).U)
+          dut.io.logicalRequest.bits.operandRole.poke(operandRoles(index))
+          dut.io.logicalRequest.bits.blockAddress.poke((0x2000 + index * 128).U)
+          dut.io.logicalRequest.bits.isWrite.poke(writeKinds(index).B)
+          dut.io.logicalRequest.bits.data.poke((0x100 + index).U)
+          dut.io.logicalRequest.bits.byteMask.poke((BigInt(1) << index).U)
+          dut.io.logicalRequest.bits.fragmentValid.poke((1 << index).U)
+          dut.io.logicalRequest.bits.destinationKind.poke(destinationKinds(index))
+          dut.io.logicalRequest.bits.ownerRequestIndex.poke((index + 1).U)
+          dut.io.logicalRequest.bits.destinationIndex.poke(index.U)
+          dut.io.logicalRequest.ready.expect(true.B)
+          if (index > 0) {
+            dut.io.backendRequest.valid.expect(true.B)
+            transactionIds +=
+              dut.io.backendRequest.bits.localTransactionId.peek().litValue
+          }
+          dut.clock.step()
+        }
+        transactionIds +=
+          dut.io.backendRequest.bits.localTransactionId.peek().litValue
+        dut.io.logicalRequest.valid.poke(false.B)
+        dut.clock.step()
+        dut.io.backendRequest.ready.poke(false.B)
+        assert(transactionIds.distinct.size == 4)
+        dut.io.outstandingMask.expect(15.U)
+
+        for (index <- order) {
+          dut.io.backendResponse.bits.localTransactionId.poke(transactionIds(index).U)
+          dut.io.backendResponse.bits.data.poke((0x8000 + permutations * 4 + index).U)
+          dut.io.backendResponse.bits.accessFault.poke(false.B)
+          dut.io.backendResponse.valid.poke(true.B)
+          dut.io.backendResponse.ready.expect(true.B)
+          dut.clock.step()
+          dut.io.backendResponse.valid.poke(false.B)
+          dut.io.logicalResponse.valid.expect(true.B)
+          dut.io.logicalResponse.bits.ownerRequestIndex.expect((index + 1).U)
+          dut.io.logicalResponse.bits.destinationIndex.expect(index.U)
+          dut.io.logicalResponse.bits.destinationKind.expect(destinationKinds(index))
+          dut.io.logicalResponse.bits.operandRole.expect(operandRoles(index))
+          dut.io.logicalResponse.bits.fragmentValid.expect((1 << index).U)
+          dut.io.logicalResponse.bits.isWriteAck.expect(writeKinds(index).B)
+          dut.io.logicalResponse.bits.data.expect(
+            (0x8000 + permutations * 4 + index).U)
+          dut.io.logicalResponse.ready.poke(true.B)
+          dut.clock.step()
+          dut.io.logicalResponse.ready.poke(false.B)
+        }
+        dut.io.outstandingMask.expect(0.U)
+        dut.io.protocolFault.valid.expect(false.B)
+        permutations += 1
+      }
+      assert(permutations == 24)
+      println("RT_FOUNDATION_ACK_ORDER {\"schema\":\"ventus_foundation_ack_order_v1\"," +
+        "\"outstanding_domain\":4,\"response_permutations\":24," +
+        "\"destination_kinds\":4,\"private_ack_identity\":true," +
+        "\"boundary_ack_identity\":true,\"resume_identity\":true," +
+        "\"operand_identity\":true,\"final_outstanding\":0}")
+    }
+  }
 }

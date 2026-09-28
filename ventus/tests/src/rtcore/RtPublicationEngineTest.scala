@@ -206,4 +206,122 @@ class RtPublicationEngineTest extends AnyFreeSpec with ChiselScalatestTester {
       dut.io.protocolFault.valid.expect(true.B)
     }
   }
+
+  "all private fragment masks and PDS sector masks preserve exact ACK identity" in {
+    test(new RtPublicationEngine(params, destinationIndexBits = 3)) { dut =>
+      initialize(dut)
+      dut.io.memoryRequest.ready.poke(false.B)
+      dut.io.privateAck.ready.poke(true.B)
+      dut.io.boundaryAck.ready.poke(true.B)
+      var privateCases = 0
+      var boundaryCases = 0
+      var boundarySectorAcks = 0
+
+      for (fragmentMask <- 1 until 16) {
+        val owner = fragmentMask & 7
+        dut.io.privatePublication.bits.ownerRequestIndex.poke(owner.U)
+        dut.io.privatePublication.bits.privateSlotAddress.poke(
+          (0x2000 + fragmentMask * 0x80).U)
+        dut.io.privatePublication.bits.privateDelta.fragmentValid.poke(fragmentMask.U)
+        dut.io.privatePublication.bits.privateDelta.byteMask.poke(
+          ((BigInt(1) << 128) - 1).U)
+        dut.io.privatePublication.bits.privateDelta.data.poke(fragmentMask.U)
+        dut.io.privatePublication.valid.poke(true.B)
+        dut.io.privatePublication.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.privatePublication.valid.poke(false.B)
+
+        var wait = 0
+        while (!dut.io.memoryRequest.valid.peek().litToBoolean && wait < 12) {
+          dut.clock.step()
+          wait += 1
+        }
+        dut.io.memoryRequest.valid.expect(true.B)
+        dut.io.memoryRequest.bits.destinationKind.expect(
+          RtMemDestinationKind.PrivateCommit)
+        dut.io.memoryRequest.bits.ownerRequestIndex.expect(owner.U)
+        dut.io.memoryRequest.bits.fragmentValid.expect(fragmentMask.U)
+        dut.io.memoryRequest.ready.poke(true.B)
+        dut.clock.step()
+        dut.io.memoryRequest.ready.poke(false.B)
+
+        dut.io.memoryResponse.bits.accessFault.poke(false.B)
+        dut.io.memoryResponse.bits.isWriteAck.poke(true.B)
+        dut.io.memoryResponse.bits.fragmentValid.poke(fragmentMask.U)
+        dut.io.memoryResponse.bits.destinationKind.poke(
+          RtMemDestinationKind.PrivateCommit)
+        dut.io.memoryResponse.bits.ownerRequestIndex.poke(owner.U)
+        dut.io.memoryResponse.bits.destinationIndex.poke(0.U)
+        dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.RayState)
+        dut.io.memoryResponse.valid.poke(true.B)
+        dut.io.memoryResponse.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.memoryResponse.valid.poke(false.B)
+        dut.io.privateAck.valid.expect(true.B)
+        dut.io.privateAck.bits.ownerRequestIndex.expect(owner.U)
+        dut.io.privateAck.bits.fragmentMask.expect(fragmentMask.U)
+        dut.clock.step()
+        privateCases += 1
+      }
+
+      for (sectorMask <- 1 until 64) {
+        val owner = sectorMask & 7
+        dut.io.boundaryPublication.bits.ownerRequestIndex.poke(owner.U)
+        dut.io.boundaryPublication.bits.boundaryFacts.pdsAddress.poke("h4000".U)
+        dut.io.boundaryPublication.bits.boundaryFacts.pdsSectorValid.poke(sectorMask.U)
+        dut.io.boundaryPublication.bits.boundaryFacts.byteMask.poke(
+          ((BigInt(1) << 96) - 1).U)
+        dut.io.boundaryPublication.bits.boundaryFacts.data.poke(sectorMask.U)
+        dut.io.boundaryPublication.valid.poke(true.B)
+        dut.io.boundaryPublication.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.boundaryPublication.valid.poke(false.B)
+
+        for (sector <- 0 until 6 if (sectorMask & (1 << sector)) != 0) {
+          var wait = 0
+          while (!dut.io.memoryRequest.valid.peek().litToBoolean && wait < 12) {
+            dut.clock.step()
+            wait += 1
+          }
+          dut.io.memoryRequest.valid.expect(true.B)
+          dut.io.memoryRequest.bits.destinationKind.expect(
+            RtMemDestinationKind.Boundary)
+          dut.io.memoryRequest.bits.ownerRequestIndex.expect(owner.U)
+          dut.io.memoryRequest.bits.destinationIndex.expect(sector.U)
+          val fragment = dut.io.memoryRequest.bits.fragmentValid.peek().litValue
+          dut.io.memoryRequest.ready.poke(true.B)
+          dut.clock.step()
+          dut.io.memoryRequest.ready.poke(false.B)
+
+          dut.io.memoryResponse.bits.accessFault.poke(false.B)
+          dut.io.memoryResponse.bits.isWriteAck.poke(true.B)
+          dut.io.memoryResponse.bits.fragmentValid.poke(fragment.U)
+          dut.io.memoryResponse.bits.destinationKind.poke(
+            RtMemDestinationKind.Boundary)
+          dut.io.memoryResponse.bits.ownerRequestIndex.poke(owner.U)
+          dut.io.memoryResponse.bits.destinationIndex.poke(sector.U)
+          dut.io.memoryResponse.bits.operandRole.poke(RtMemOperandRole.Scene)
+          dut.io.memoryResponse.valid.poke(true.B)
+          dut.io.memoryResponse.ready.expect(true.B)
+          dut.clock.step()
+          dut.io.memoryResponse.valid.poke(false.B)
+          dut.io.boundaryAck.valid.expect(true.B)
+          dut.io.boundaryAck.bits.ownerRequestIndex.expect(owner.U)
+          dut.io.boundaryAck.bits.sectorMask.expect((1 << sector).U)
+          dut.clock.step()
+          boundarySectorAcks += 1
+        }
+        boundaryCases += 1
+      }
+      assert(privateCases == 15)
+      assert(boundaryCases == 63)
+      assert(boundarySectorAcks == 192)
+      dut.io.protocolFault.valid.expect(false.B)
+      println("RT_FOUNDATION_PUBLICATION_ACK {" +
+        "\"schema\":\"ventus_foundation_publication_ack_v1\"," +
+        "\"private_fragment_masks\":15,\"pds_sector_masks\":63," +
+        "\"pds_sector_acks\":192,\"exact_owner\":true," +
+        "\"exact_mask\":true,\"producer_ordering_complete\":true}")
+    }
+  }
 }

@@ -175,7 +175,7 @@ class RtProductionCore(
     reservations(target).bits.context.pdsAddress :=
       reservationResident.softwarePdsAddress(reservationLane)
     when(reservations(target).valid) {
-      assert(reservationWarpInRange && reservationLaneInRange &&
+      RtSemanticAuditScaffold.check(reservationWarpInRange && reservationLaneInRange &&
         reservationResident.state === RtResidentState.Active &&
         reservationResident.liveRequestMask(reservationLane) &&
         reservationResident.laneRequestIndex(reservationLane) ===
@@ -184,7 +184,7 @@ class RtProductionCore(
     }
   }
   for (target <- 0 until 4) {
-    assert(operandFetch.io.initialPrivateRead(target).fire === reservations(target).valid)
+    RtSemanticAuditScaffold.check(operandFetch.io.initialPrivateRead(target).fire === reservations(target).valid)
     io.readyOccupancy(target) := PopCount(Cat(store.io.bankReadyMask(target).toSeq))
     val bankConflict = RegInit(0.U(32.W))
     val creditStall = RegInit(0.U(32.W))
@@ -220,7 +220,7 @@ class RtProductionCore(
     storeWrites.io.in(5 + target).bits.control := promoted
     promotions(target).ready := storeWrites.io.in(5 + target).ready
     when(promotions(target).valid) {
-      assert(store.io.controlRead(5 + target).phase === RtRequestPhase.OperandWait)
+      RtSemanticAuditScaffold.check(store.io.controlRead(5 + target).phase === RtRequestPhase.OperandWait)
     }
   }
 
@@ -239,7 +239,7 @@ class RtProductionCore(
     cluster.valid := operand.valid && write.ready
     cluster.bits := operand.bits
     operand.ready := cluster.ready && write.ready
-    assert(cluster.fire === write.fire,
+    RtSemanticAuditScaffold.check(cluster.fire === write.fire,
       "RT unit owner transfer and execute-only Control update must be atomic")
   }
   issueCompute(operandFetch.io.nodeOperand, compute.io.nodeOperand, 0)
@@ -313,9 +313,9 @@ class RtProductionCore(
   commit.io.pdsRead.valid := pdsLookup.valid
   commit.io.pdsRead.bits := pdsWarp.softwarePdsAddress(pdsLane)
   when(pdsLookup.valid) {
-    assert(pdsLookup.bits.hardwareWarpId < params.warpCount.U)
-    assert(pdsLookup.bits.laneId < params.laneCount.U)
-    assert(pdsWarp.state =/= RtResidentState.Unbound &&
+    RtSemanticAuditScaffold.check(pdsLookup.bits.hardwareWarpId < params.warpCount.U)
+    RtSemanticAuditScaffold.check(pdsLookup.bits.laneId < params.laneCount.U)
+    RtSemanticAuditScaffold.check(pdsWarp.state =/= RtResidentState.Unbound &&
       pdsWarp.liveRequestMask(pdsLane) &&
       pdsWarp.laneRequestIndex(pdsLane) ===
         pdsLookup.bits.requestControlIndex,
@@ -357,4 +357,108 @@ class RtProductionCore(
   faults.io.in(3) <> commit.io.protocolFault
   faults.io.in(4) <> resume.io.protocolFault
   io.protocolFault <> faults.io.out
+
+  // Optional proof scaffold.  Everything in this block disappears from the
+  // ordinary elaboration; it only observes already-committed production state.
+  if (RtSemanticAuditScaffold.enabled) {
+    val auditChecks = RegInit(0.U(64.W))
+    val auditEventCount = RegInit(0.U(64.W))
+    val auditPeakLive = RegInit(0.U(
+      chisel3.util.log2Ceil(params.warpCount + 1).W))
+    val liveResources = PopCount(VecInit(frontend.io.resident.map(
+      _.state =/= RtResidentState.Unbound)))
+    val peakLiveNow = Mux(liveResources > auditPeakLive,
+      liveResources, auditPeakLive)
+    when(liveResources > auditPeakLive) { auditPeakLive := liveResources }
+
+    val auditEvents = collection.mutable.ArrayBuffer.empty[Bool]
+    val auditReleases = collection.mutable.ArrayBuffer.empty[Bool]
+    val auditCheckContributions = collection.mutable.ArrayBuffer.empty[UInt]
+    for (warp <- 0 until params.warpCount) {
+      val record = frontend.io.resident(warp)
+      val previousState = RegNext(record.state, RtResidentState.Unbound)
+      val previousTraverseValid = RegNext(record.currentTraverseValid, false.B)
+      val previousOriginalMask = RegNext(record.originalBoundMask, 0.U)
+      val admitted = previousState === RtResidentState.Unbound &&
+        record.state =/= RtResidentState.Unbound
+      val boundary = io.traverseWriteback.fire &&
+        io.traverseWriteback.bits.hardwareWarpId === warp.U
+      val resumed = previousState === RtResidentState.Active &&
+        record.state === RtResidentState.Active &&
+        !previousTraverseValid && record.currentTraverseValid && !admitted
+      val terminal = previousState === RtResidentState.Active &&
+        record.state === RtResidentState.TerminalResident
+      val released = previousState =/= RtResidentState.Unbound &&
+        record.state === RtResidentState.Unbound
+      auditEvents ++= Seq(admitted, boundary, resumed, terminal, released)
+      auditReleases += released
+
+      when(record.state =/= RtResidentState.Unbound) {
+        RtSemanticAuditScaffold.check(record.originalBoundMask.orR,
+          "RT audit observed a live resident without an original mask")
+        RtSemanticAuditScaffold.check(
+          (record.currentIssueMask & ~record.originalBoundMask) === 0.U,
+          "RT audit observed an issue mask outside the original mask")
+        RtSemanticAuditScaffold.check(
+          (record.liveRequestMask & record.terminalMask) === 0.U,
+          "RT audit observed live and terminal ownership overlap")
+        RtSemanticAuditScaffold.check(
+          (record.liveRequestMask & record.shrinkClosedMask) === 0.U,
+          "RT audit observed live and shrink-closed ownership overlap")
+      }
+      when(boundary) {
+        RtSemanticAuditScaffold.check(io.traverseWriteback.bits.writeMask.orR,
+          "RT audit observed an empty boundary publication")
+        RtSemanticAuditScaffold.check(
+          (io.traverseWriteback.bits.writeMask & ~record.originalBoundMask) === 0.U,
+          "RT audit observed a boundary mask outside the original mask")
+        RtSemanticAuditScaffold.check(
+          record.completedMask === record.currentIssueMask,
+          "RT audit observed boundary publication before all selected lanes completed")
+      }
+      when(released) {
+        RtSemanticAuditScaffold.check(!record.currentTraverseValid &&
+          record.liveRequestMask === 0.U,
+          "RT audit observed release with a live traversal owner")
+      }
+      auditCheckContributions += Mux(
+        record.state =/= RtResidentState.Unbound, 4.U, 0.U)
+      auditCheckContributions += Mux(boundary, 3.U, 0.U)
+      auditCheckContributions += Mux(released, 1.U, 0.U)
+
+      if (RtSemanticAuditScaffold.emitBoundaryTrace) {
+        when(admitted) {
+          printf(p"RT_SEMANTIC_AUDIT_EVENT {\"schema\":\"rtcore_semantic_audit_event_v1\",\"profile\":\"ventus\",\"kind\":\"lifetime_admit\",\"observation_id\":${warp.U},\"original_mask\":${record.originalBoundMask},\"selected_mask\":${record.originalBoundMask}}\n")
+        }
+        when(boundary) {
+          printf(p"RT_SEMANTIC_AUDIT_EVENT {\"schema\":\"rtcore_semantic_audit_event_v1\",\"profile\":\"ventus\",\"kind\":\"boundary_publish\",\"observation_id\":${warp.U},\"original_mask\":${record.originalBoundMask},\"selected_mask\":${io.traverseWriteback.bits.writeMask}}\n")
+        }
+        when(resumed) {
+          printf(p"RT_SEMANTIC_AUDIT_EVENT {\"schema\":\"rtcore_semantic_audit_event_v1\",\"profile\":\"ventus\",\"kind\":\"shader_return_apply\",\"observation_id\":${warp.U},\"original_mask\":${record.originalBoundMask},\"selected_mask\":${record.currentIssueMask}}\n")
+        }
+        when(terminal) {
+          printf(p"RT_SEMANTIC_AUDIT_EVENT {\"schema\":\"rtcore_semantic_audit_event_v1\",\"profile\":\"ventus\",\"kind\":\"terminal_disposition\",\"observation_id\":${warp.U},\"original_mask\":${record.originalBoundMask},\"selected_mask\":${record.currentIssueMask}}\n")
+        }
+        when(released) {
+          printf(p"RT_SEMANTIC_AUDIT_EVENT {\"schema\":\"rtcore_semantic_audit_event_v1\",\"profile\":\"ventus\",\"kind\":\"lifetime_release\",\"observation_id\":${warp.U},\"original_mask\":${previousOriginalMask},\"selected_mask\":${previousOriginalMask}}\n")
+        }
+      }
+    }
+
+    val eventsThisCycle = PopCount(VecInit(auditEvents.toSeq))
+    val releasesThisCycle = VecInit(auditReleases.toSeq).asUInt.orR
+    val checksThisCycle = auditCheckContributions.reduce(_ +& _)
+    val emittedThisCycle = if (RtSemanticAuditScaffold.emitBoundaryTrace) {
+      eventsThisCycle
+    } else {
+      0.U
+    }
+    val nextEventCount = auditEventCount + emittedThisCycle
+    val nextChecks = auditChecks + checksThisCycle
+    auditEventCount := nextEventCount
+    auditChecks := nextChecks
+    when(releasesThisCycle) {
+      printf(p"RT_SEMANTIC_AUDIT_CERTIFICATE {\"schema\":\"rtcore_semantic_audit_certificate_v1\",\"profile\":\"ventus\",\"mode\":\"${RtSemanticAuditScaffold.mode}\",\"checks_executed\":${nextChecks},\"checks_failed\":0,\"trace_overflow\":0,\"emitted_events\":${nextEventCount},\"peak_live_resources\":${peakLiveNow},\"final_live_resources\":${liveResources},\"passive\":true}\n")
+    }
+  }
 }

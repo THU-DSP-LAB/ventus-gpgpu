@@ -133,6 +133,84 @@ class RtFoundationPropertyTest extends AnyFreeSpec with ChiselScalatestTester {
     dut.io.completion.valid.poke(false.B)
   }
 
+  private def admitAndPause(
+    dut: RtHardOpFrontendHarness,
+    originalMask: Int,
+    pc: Int
+  ): Map[Int, BigInt] = {
+    sendHeader(dut, RtHardOp.Traverse, warp = 0, originalMask,
+      destination = originalMask, pc)
+    sendBeat(dut, RtIssueAddressKind.Pds, originalMask,
+      base = 0x8000, stride = 4)
+    sendBeat(dut, RtIssueAddressKind.Private, originalMask,
+      base = 0x1000, stride = 0x80)
+    awaitActive(dut, 0)
+    val lanes = (0 until params.laneCount).filter(lane =>
+      (originalMask & (1 << lane)) != 0)
+    val requests = lanes.map { lane =>
+      lane -> dut.io.resident(0).laneRequestIndex(lane).peek().litValue
+    }.toMap
+    for (lane <- lanes) {
+      completeLane(dut, 0, lane, requests(lane),
+        result = 0x20 + lane, terminal = false)
+    }
+    dut.io.traverseWriteback.valid.expect(true.B)
+    dut.io.traverseWriteback.bits.writeMask.expect(originalMask.U)
+    dut.io.traverseWriteback.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.traverseWriteback.ready.poke(false.B)
+    dut.io.resident(0).state.expect(RtResidentState.Active)
+    dut.io.resident(0).currentTraverseValid.expect(false.B)
+    dut.io.resident(0).liveRequestMask.expect(originalMask.U)
+    requests
+  }
+
+  private def resumeTerminalAndRelease(
+    dut: RtHardOpFrontendHarness,
+    originalMask: Int,
+    nextMask: Int,
+    requests: Map[Int, BigInt],
+    pc: Int
+  ): Unit = {
+    sendHeader(dut, RtHardOp.Traverse, warp = 0, nextMask,
+      destination = nextMask, pc)
+    sendBeat(dut, RtIssueAddressKind.Pds, nextMask,
+      base = 0x8000, stride = 4)
+    sendBeat(dut, RtIssueAddressKind.Private, nextMask,
+      base = 0x1000, stride = 0x80)
+    awaitActive(dut, 0)
+    dut.io.resident(0).originalBoundMask.expect(originalMask.U)
+    dut.io.resident(0).currentIssueMask.expect(nextMask.U)
+    dut.io.resident(0).liveRequestMask.expect(nextMask.U)
+    dut.io.resident(0).shrinkClosedMask.expect((originalMask & ~nextMask).U)
+    for (lane <- 0 until params.laneCount if (nextMask & (1 << lane)) != 0) {
+      dut.io.resident(0).laneRequestIndex(lane).expect(requests(lane).U)
+      completeLane(dut, 0, lane, requests(lane),
+        result = 0x40 + lane, terminal = true)
+    }
+    dut.io.traverseWriteback.valid.expect(true.B)
+    dut.io.traverseWriteback.bits.writeMask.expect(nextMask.U)
+    dut.io.traverseWriteback.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.traverseWriteback.ready.poke(false.B)
+    dut.io.resident(0).state.expect(RtResidentState.TerminalResident)
+    dut.io.resident(0).terminalMask.expect(nextMask.U)
+    dut.io.resident(0).shrinkClosedMask.expect((originalMask & ~nextMask).U)
+
+    sendHeader(dut, RtHardOp.Release, warp = 0, originalMask,
+      destination = 0, pc = pc + 4)
+    sendBeat(dut, RtIssueAddressKind.Pds, originalMask,
+      base = 0x8000, stride = 4)
+    dut.io.releaseCommit.valid.expect(true.B)
+    dut.clock.step()
+    dut.io.resident(0).state.expect(RtResidentState.Unbound)
+    dut.io.releaseCompletion.valid.expect(true.B)
+    dut.io.releaseCompletion.ready.poke(true.B)
+    dut.clock.step()
+    dut.io.releaseCompletion.ready.poke(false.B)
+    dut.io.freeMask.expect(((1 << params.requestEntryCount) - 1).U)
+  }
+
   "all four-lane masks and completion orders preserve atomic aggregation and release" in {
     test(new RtHardOpFrontendHarness(params)) { dut =>
       initialize(dut)
@@ -233,6 +311,57 @@ class RtFoundationPropertyTest extends AnyFreeSpec with ChiselScalatestTester {
       println("RT_FOUNDATION_CAPACITY {\"schema\":\"ventus_foundation_capacity_v1\"," +
         "\"request_rows\":4,\"owned_rows\":4,\"stall_cycles\":6," +
         "\"capacity_stall\":true}")
+    }
+  }
+
+  "all nonempty four-lane subset resumes close omitted owners and reject empty masks" in {
+    test(new RtHardOpFrontendHarness(params)) { dut =>
+      initialize(dut)
+      dut.clock.step()
+      var legalPairs = 0
+      var strictSubsets = 0
+      for {
+        originalMask <- 1 until (1 << params.laneCount)
+        nextMask <- 1 until (1 << params.laneCount)
+        if (nextMask & ~originalMask) == 0
+      } {
+        val pc = 0x1000 + legalPairs * 8
+        val requests = admitAndPause(dut, originalMask, pc)
+        resumeTerminalAndRelease(dut, originalMask, nextMask, requests, pc + 2)
+        legalPairs += 1
+        if (nextMask != originalMask) strictSubsets += 1
+      }
+      assert(legalPairs == 65)
+      assert(strictSubsets == 50)
+
+      var emptyRejects = 0
+      for (originalMask <- 1 until (1 << params.laneCount)) {
+        val pc = 0x4000 + originalMask * 8
+        val requests = admitAndPause(dut, originalMask, pc)
+        dut.io.issueHeader.bits.operation.poke(RtHardOp.Traverse)
+        dut.io.issueHeader.bits.hardwareWarpId.poke(0.U)
+        dut.io.issueHeader.bits.destinationVreg.poke(0.U)
+        dut.io.issueHeader.bits.issuePc.poke((pc + 2).U)
+        dut.io.issueHeader.bits.activeLaneMask.poke(0.U)
+        dut.io.issueHeader.valid.poke(true.B)
+        dut.io.issueHeader.ready.expect(true.B)
+        dut.clock.step()
+        dut.io.issueHeader.valid.poke(false.B)
+        dut.io.protocolFault.valid.expect(true.B)
+        dut.io.protocolFault.bits.affectedLaneMask.expect(0.U)
+        dut.io.resident(0).liveRequestMask.expect(originalMask.U)
+        dut.clock.step()
+        dut.io.protocolFault.valid.expect(false.B)
+        resumeTerminalAndRelease(dut, originalMask, originalMask,
+          requests, pc + 4)
+        emptyRejects += 1
+      }
+      assert(emptyRejects == 15)
+      println("RT_FOUNDATION_MASK_SHRINK {\"schema\":\"ventus_foundation_mask_shrink_v1\"," +
+        "\"lane_domain\":4,\"legal_subset_pairs\":65,\"strict_subset_pairs\":50," +
+        "\"empty_rejections\":15,\"omitted_owner_closed\":true," +
+        "\"retained_owner_preserved\":true,\"original_mask_release\":true," +
+        "\"final_resources_quiescent\":true}")
     }
   }
 }

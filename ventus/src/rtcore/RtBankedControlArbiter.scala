@@ -31,6 +31,6 @@ class RtBankedControlArbiter(params: RtRequestControlStoreParams, writers: Int)
         banks(bank).io.in(writer).ready
     }).asUInt.orR
     io.conflict(writer) := io.in(writer).valid && !io.in(writer).ready
-    assert(PopCount(VecInit(banks.map(_.io.in(writer).fire))) <= 1.U)
+    RtSemanticAuditScaffold.check(PopCount(VecInit(banks.map(_.io.in(writer).fire))) <= 1.U)
   }
 }

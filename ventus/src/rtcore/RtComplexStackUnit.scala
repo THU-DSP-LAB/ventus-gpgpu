@@ -283,9 +283,9 @@ class RtComplexStackUnit(
       RtPrivateUpdateKind.FrontierDelta)
 
     when(state === output) {
-      assert(result.header.resultKind === RtNodeResultKind.MultiChildValue.U)
-      assert(node.childCount >= 2.U && node.childCount <= 4.U)
-      assert(node.childValidMask === ((1.U(5.W) << node.childCount) - 1.U)(3, 0))
+      RtSemanticAuditScaffold.check(result.header.resultKind === RtNodeResultKind.MultiChildValue.U)
+      RtSemanticAuditScaffold.check(node.childCount >= 2.U && node.childCount <= 4.U)
+      RtSemanticAuditScaffold.check(node.childValidMask === ((1.U(5.W) << node.childCount) - 1.U)(3, 0))
     }
   }.elsewhen(work.source === RtComplexStackSource.Instance) {
     val result = work.payload.asTypeOf(new RtInstanceUnitResult(params))

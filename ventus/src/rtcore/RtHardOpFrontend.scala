@@ -302,8 +302,8 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   initialControl.frontierSlotClass.foreach(_ := RtTarget.Node)
 
   when(state === allocate) {
-    assert(remainingMask.orR)
-    assert(io.freeMask.orR, "RT admission lost its whole-mask free-entry reservation")
+    RtSemanticAuditScaffold.check(remainingMask.orR)
+    RtSemanticAuditScaffold.check(io.freeMask.orR, "RT admission lost its whole-mask free-entry reservation")
     driveControlWrite(activeLane, freeIndex, initialControl)
     when(io.controlWrite.fire) {
       assignedIndex(activeLane) := freeIndex
@@ -338,7 +338,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   publishControl.phase := RtRequestPhase.Ready
 
   when(state === publish) {
-    assert(remainingMask.orR)
+    RtSemanticAuditScaffold.check(remainingMask.orR)
     driveControlWrite(activeLane, assignedIndex(activeLane), publishControl)
     when(io.controlWrite.fire) {
       remainingMask := remainingMask.bitSet(activeLane, false.B)
@@ -362,7 +362,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
     residents(safeHeaderWarp).liveRequestMask & ~header.activeLaneMask
 
   when(state === resumeValidate && resumeReadPrepared) {
-    assert(remainingMask.orR)
+    RtSemanticAuditScaffold.check(remainingMask.orR)
     resumeReadPrepared := false.B
     when(!resumeControlMatches) {
       fault("h05".U, header.hardwareWarpId, header.issuePc, header.activeLaneMask)
@@ -395,9 +395,9 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   // the frontend remains busy, so no allocator can observe a freed row before
   // the resident disposition commit below makes the shrink visible.
   when(state === resumeShrink && resumeReadPrepared) {
-    assert(remainingMask.orR)
-    assert(!resumeLaneSelected)
-    assert(resumeControlOwnerMatches,
+    RtSemanticAuditScaffold.check(remainingMask.orR)
+    RtSemanticAuditScaffold.check(!resumeLaneSelected)
+    RtSemanticAuditScaffold.check(resumeControlOwnerMatches,
       "RT mask-shrink may release only a matching paused request")
     driveControlWrite(activeLane, resumeReadIndex, shrinkFreeControl)
     io.controlWrite.bits.commitStateWriteEnable := true.B
@@ -423,7 +423,7 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   }
 
   when(state === resumePublish && resumeReadPrepared) {
-    assert(remainingMask.orR)
+    RtSemanticAuditScaffold.check(remainingMask.orR)
     io.resumeRequest.valid := true.B
     io.resumeRequest.bits.requestControlIndex :=
       resumeReadIndex
@@ -506,21 +506,21 @@ class RtHardOpFrontend(params: RtCoreParams) extends Module {
   for (warp <- 0 until params.warpCount) {
     val record = residents(warp)
     when(record.state =/= RtResidentState.Unbound) {
-      assert((record.currentIssueMask & ~record.originalBoundMask) === 0.U)
-      assert((record.liveRequestMask & ~record.originalBoundMask) === 0.U)
-      assert((record.terminalMask & ~record.originalBoundMask) === 0.U)
-      assert((record.shrinkClosedMask & ~record.originalBoundMask) === 0.U)
-      assert((record.completedMask & ~record.currentIssueMask) === 0.U)
-      assert((record.liveRequestMask & record.terminalMask) === 0.U)
-      assert((record.liveRequestMask & record.shrinkClosedMask) === 0.U)
-      assert((record.terminalMask & record.shrinkClosedMask) === 0.U)
-      assert((record.liveRequestMask | record.terminalMask | record.shrinkClosedMask) ===
+      RtSemanticAuditScaffold.check((record.currentIssueMask & ~record.originalBoundMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.liveRequestMask & ~record.originalBoundMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.terminalMask & ~record.originalBoundMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.shrinkClosedMask & ~record.originalBoundMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.completedMask & ~record.currentIssueMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.liveRequestMask & record.terminalMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.liveRequestMask & record.shrinkClosedMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.terminalMask & record.shrinkClosedMask) === 0.U)
+      RtSemanticAuditScaffold.check((record.liveRequestMask | record.terminalMask | record.shrinkClosedMask) ===
         record.originalBoundMask)
     }
     when(record.state === RtResidentState.TerminalResident) {
-      assert((record.terminalMask | record.shrinkClosedMask) === record.originalBoundMask)
-      assert(record.liveRequestMask === 0.U)
-      assert(!record.currentTraverseValid)
+      RtSemanticAuditScaffold.check((record.terminalMask | record.shrinkClosedMask) === record.originalBoundMask)
+      RtSemanticAuditScaffold.check(record.liveRequestMask === 0.U)
+      RtSemanticAuditScaffold.check(!record.currentTraverseValid)
     }
   }
 }

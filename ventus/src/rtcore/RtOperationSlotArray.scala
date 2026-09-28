@@ -75,7 +75,7 @@ class RtOperationSlotArray(params: RtOperationSlotArrayParams) extends Module {
     (io.progress.bits.slotIndex === slot.U) -> slots(slot).io.progress.ready
   })
   when(io.progress.valid) {
-    assert(progressIndexInRange, "RT operation-slot progress index is out of range")
+    RtSemanticAuditScaffold.check(progressIndexInRange, "RT operation-slot progress index is out of range")
   }
 
   val promoteSelector = Module(new RtRoundRobinSelector(params.slotCount, params.slotIndexBits))

@@ -93,7 +93,7 @@ class RtOperandFetch(
     initialReads(target).io.enq <> io.initialPrivateRead(target)
     rayReads.io.in(target) <> initialReads(target).io.deq
     when(io.initialPrivateRead(target).fire) {
-      assert(io.initialPrivateRead(target).bits.fragmentValid.orR)
+      RtSemanticAuditScaffold.check(io.initialPrivateRead(target).bits.fragmentValid.orR)
     }
   }
   private val rayRequest = Wire(Decoupled(new RtMemReq128(core, destinationIndexBits)))
@@ -162,7 +162,7 @@ class RtOperandFetch(
                       identity: Vec[SlotIdentity]): Unit = {
     val slot = narrowSlot(reservation.bits.slotIndex, count)
     when(reservation.valid) {
-      assert(reservation.bits.slotIndex < count.U)
+      RtSemanticAuditScaffold.check(reservation.bits.slotIndex < count.U)
       identity(slot).valid := true.B
       identity(slot).ownerRequestIndex := reservation.bits.ownerRequestIndex
       identity(slot).context := reservation.bits.context
@@ -417,7 +417,7 @@ class RtOperandFetch(
     addressStage := 3.U
   }
   when(addressStage === 3.U) {
-    assert(candidate.valid, "RT selected operand must remain pending until descriptor capture")
+    RtSemanticAuditScaffold.check(candidate.valid, "RT selected operand must remain pending until descriptor capture")
     addressInput := candidate
     addressStage := 1.U
   }
@@ -437,7 +437,7 @@ class RtOperandFetch(
     addressStage := 0.U
   }
   when(sceneRequest.valid) {
-    assert(activePacket.fragmentValid.orR,
+    RtSemanticAuditScaffold.check(activePacket.fragmentValid.orR,
       "RT operand fetch must never issue a zero-fragment packet")
   }
   when(packetFire) {
@@ -509,7 +509,7 @@ class RtOperandFetch(
   private val instanceBase = primitiveBase + params.primitiveSlots
   private val frontierBase = instanceBase + params.instanceSlots
   when(responseValid && !responseRouteValid && !progressValid && !faultValid) {
-    assert(PopCount(flatMatches) <= 1.U,
+    RtSemanticAuditScaffold.check(PopCount(flatMatches) <= 1.U,
       "RT operand response must have exactly one target-slot owner")
     responseRouteValid := true.B
     responseMatches := flatMatches.asUInt.orR
@@ -524,7 +524,7 @@ class RtOperandFetch(
     responseOwner := responseBits.ownerRequestIndex
   }
   when(responseRouteValid) {
-    assert(responseValid && responseBits.ownerRequestIndex === responseOwner &&
+    RtSemanticAuditScaffold.check(responseValid && responseBits.ownerRequestIndex === responseOwner &&
       responseBits.destinationIndex === responseSlot,
       "RT response producer must hold its owner until response commit")
   }
@@ -752,7 +752,7 @@ class RtOperandFetch(
       selected.ownerRequestIndex === issue.bits.ownerRequestIndex
     when(issue.fire) { identity(issueSlot).valid := false.B }
     when(issue.valid) {
-      assert(indexInRange && selected.valid &&
+      RtSemanticAuditScaffold.check(indexInRange && selected.valid &&
         selected.ownerRequestIndex === issue.bits.ownerRequestIndex,
         "RT unit issue lost its bound operand-slot owner")
     }

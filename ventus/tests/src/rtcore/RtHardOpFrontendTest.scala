@@ -13,7 +13,7 @@ import rtcore._
 class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   private val storeParams = RtRequestControlStoreParams(
     params.requestEntryCount,
-    readPortCount = 2,
+    readPortCount = 3,
     params.widths,
     params.bankCount
   )
@@ -53,6 +53,7 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   frontend.io.controlRead := store.io.controlRead(0)
   store.io.readIndex(0) := frontend.io.controlReadIndex
   store.io.readIndex(1) := io.debugControlReadIndex
+  store.io.readIndex(2) := io.completion.bits.requestControlIndex
   io.debugControlRead := store.io.controlRead(1)
   frontend.io.controlWrite.ready := true.B
   store.io.write.valid := frontend.io.controlWrite.valid
@@ -60,12 +61,16 @@ class RtHardOpFrontendHarness(params: RtCoreParams) extends Module {
   for (bank <- 0 until params.bankCount) {
     store.io.bankWrite(bank).valid := false.B
     store.io.bankWrite(bank).bits := 0.U.asTypeOf(store.io.bankWrite(bank).bits)
-    when(io.completion.fire && io.completion.bits.terminal &&
+    when(io.completion.fire &&
       io.completion.bits.requestControlIndex % params.bankCount.U === bank.U) {
       store.io.bankWrite(bank).valid := true.B
       store.io.bankWrite(bank).bits.requestControlIndex :=
         io.completion.bits.requestControlIndex
-      store.io.bankWrite(bank).bits.control.phase := RtRequestPhase.Free
+      store.io.bankWrite(bank).bits.control := store.io.controlRead(2)
+      store.io.bankWrite(bank).bits.control.phase := Mux(
+        io.completion.bits.terminal,
+        RtRequestPhase.Free,
+        RtRequestPhase.PausedForSoftware)
     }
   }
 
