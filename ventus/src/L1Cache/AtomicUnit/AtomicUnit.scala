@@ -50,15 +50,18 @@ class ResTable (implicit p:Parameters)extends DCacheModule{
   for(i <- 0 until NResTabEntry){
     isMatch(i) := (io.checkAddr === resTable(i)) && resTableValid(i)
   }
+  val hasMatch = isMatch.reduce(_ | _)
   when(io.resOpcode === 3.U){
     resTable(wrPtr) := io.checkAddr
     resTableValid(wrPtr) := true.B
     wrPtr := wrPtrn
   }.elsewhen(io.resOpcode === 1.U || io.resOpcode ===2.U){
-    resTableValid(matchEntry) := false.B
+    when(hasMatch) {
+      resTableValid(matchEntry) := false.B
+    }
     wrPtr := wrPtr
   }
-  io.SCSuccess := isMatch.reduce(_ | _) && (io.resOpcode === 1.U)
+  io.SCSuccess := hasMatch && (io.resOpcode === 1.U)
 }
 
 class nxtPtrGen (depth_tab: Int) extends Module{
