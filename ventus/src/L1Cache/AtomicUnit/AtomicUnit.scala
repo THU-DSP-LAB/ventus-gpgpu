@@ -309,36 +309,31 @@ class AtomicUnit (params_in : InclusiveCacheParameters_lite)(implicit p: Paramet
       atomicL2Req.param   := 0.U
       atomicL2Req.data    := DontCare
       atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)
-      atomicL2Req.source  := Cat("b11".U,0.U(InfWriteEntryBits.W),io.L12ATUmemReq.bits.source)   
-      when(nextState === issueGet){ 
-       memRspAtomicReady := true.B           
-      }
     }
     is(issueGet){
-      when(io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits)) && io.ATU2L2memReq.ready && io.ATU2L1memRsp.ready){
+      val atomicGetRspValid = io.L22ATUmemRsp.valid && isAtomicResponse(io.L22ATUmemRsp.bits)
+      val issueGetCommit = atomicGetRspValid && io.ATU2L2memReq.ready && io.ATU2L1memRsp.ready
+      when(issueGetCommit){
         nextState := issuePut
-    }.otherwise{
-      nextState := issueGet
-    }
-    memRspAtomicReady := io.ATU2L1memRsp.ready
-    
-    atomicReqValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits))
-    atomicL1Rsp.opcode  := 1.U
-    atomicL1Rsp.data    := io.L22ATUmemRsp.bits.data
-    atomicL1Rsp.source  := io.L22ATUmemRsp.bits.source.tail(2+InfWriteEntryBits)
-    atomicL1Rsp.param   := 2.U //indicate atomic Rsp
+      }.otherwise{
+        nextState := issueGet
+      }
+      memRspAtomicReady := io.ATU2L2memReq.ready && io.ATU2L1memRsp.ready
 
-    atomicL2Req.opcode  := TLAOp_PutPart
-    atomicL2Req.address := atomicReq.a_addr
-    atomicL2Req.mask    := atomicReq.a_mask.asUInt
-    atomicL2Req.param   := 0.U
-    atomicL2Req.data    := atomicOpResultDataPut
-    atomicL2Req.source  := io.L22ATUmemRsp.bits.source
-    atomicRspValid := io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits)) && io.ATU2L2memReq.ready
-  //  when(nextState === issuePut){
-  //    atomicRspValid := true.B
-  //}
-}
+      atomicReqValid := atomicGetRspValid && io.ATU2L1memRsp.ready
+      atomicL1Rsp.opcode  := 1.U
+      atomicL1Rsp.data    := io.L22ATUmemRsp.bits.data
+      atomicL1Rsp.source  := io.L22ATUmemRsp.bits.source.tail(2+InfWriteEntryBits)
+      atomicL1Rsp.param   := 2.U //indicate atomic Rsp
+
+      atomicL2Req.opcode  := TLAOp_PutPart
+      atomicL2Req.address := atomicReq.a_addr
+      atomicL2Req.mask    := atomicReq.a_mask.asUInt
+      atomicL2Req.param   := 0.U
+      atomicL2Req.data    := atomicOpResultDataPut
+      atomicL2Req.source  := io.L22ATUmemRsp.bits.source
+      atomicRspValid := atomicGetRspValid && io.ATU2L2memReq.ready
+    }
   is(issuePut){
     when(io.L22ATUmemRsp.valid && (isAtomicResponse(io.L22ATUmemRsp.bits))){
       nextState := idle
