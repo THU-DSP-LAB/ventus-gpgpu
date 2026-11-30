@@ -14,6 +14,7 @@ VLIB_RANDOMIZE_FLAGS ?=
 export RTL_GVM_ENABLED = true
 VLIB_MILL = ./mill --no-server
 VLIB_MILL_LOCK = ../build/mill-generate.lock
+FLOCK := $(shell which flock 2>/dev/null)
 
 #=====================================================================
 # Helpers
@@ -197,14 +198,25 @@ VLIB_VERILATOR_FLAGS += --prefix Vdut -Mdir $(VLIB_DIR_BUILDOBJ)
 
 default: lib
 
-$(VLIB_SRC_V) $(VLIB_PARAMS_JSON) &: $(VLIB_SRC_SCALA)
+$(VLIB_PARAMS_JSON): $(VLIB_SRC_V)
+
+$(VLIB_SRC_V): $(VLIB_SRC_SCALA)
 	mkdir -p $(VLIB_SRC_V_DIR)
 	mkdir -p $(dir $(VLIB_MILL_LOCK))
+ifeq ($(FLOCK),)
+	cd .. && $(VLIB_MILL) ventus[6.4.0].runMain top.paramToJson --params-json sim-verilator/$(VLIB_PARAMS_JSON)
+	cd .. && $(VLIB_MILL) ventus[6.4.0].runMain circt.stage.ChiselMain --module top.GPGPU_SimTop --target chirrtl --target-dir sim-verilator/$(VLIB_SRC_V_DIR)/
+else
 	flock $(VLIB_MILL_LOCK) -c 'cd .. && $(VLIB_MILL) ventus[6.4.0].runMain top.paramToJson --params-json sim-verilator/$(VLIB_PARAMS_JSON)'
 	flock $(VLIB_MILL_LOCK) -c 'cd .. && $(VLIB_MILL) ventus[6.4.0].runMain circt.stage.ChiselMain --module top.GPGPU_SimTop --target chirrtl --target-dir sim-verilator/$(VLIB_SRC_V_DIR)/'
+endif
 	cd $(VLIB_SRC_V_DIR)/ && firtool --split-verilog GPGPU_SimTop.fir -o .
 	mv $(VLIB_SRC_V_DIR)/GPGPU_SimTop.sv $(VLIB_SRC_V)
+ifeq ($(UNAME_S),Darwin)
+	find $(VLIB_SRC_V_DIR) -name "*.sv" -type f -exec python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text("`define PRINTF_COND 1\n" + p.read_text())' {} \;
+else
 	find $(VLIB_SRC_V_DIR) -name "*.sv" -type f -exec sed -i '1i\`define PRINTF_COND 1' {} \;
+endif
 
 $(VLIB_RTL_PARAMS_CPP): $(VLIB_PARAMS_JSON) json2cpp.py
 	mkdir -p $(dir $@)
@@ -214,7 +226,9 @@ $(VLIB_PMU_SNAPSHOT_INC): $(VLIB_PARAMS_JSON) gen_pmu_snapshot_inc.py
 	mkdir -p $(dir $@)
 	python3 gen_pmu_snapshot_inc.py $< $@
 
-$(VLIB_MODEL_IDENTITY_CPP) $(VLIB_MODEL_IDENTITY_JSON) &: $(VLIB_SRC_V) $(VLIB_MODEL_INPUT_FILES)
+$(VLIB_MODEL_IDENTITY_JSON): $(VLIB_MODEL_IDENTITY_CPP)
+
+$(VLIB_MODEL_IDENTITY_CPP): $(VLIB_SRC_V) $(VLIB_MODEL_INPUT_FILES)
 	mkdir -p $(VLIB_MODEL_IDENTITY_DIR)
 	python3 gen_model_identity.py \
 	  --root $(CURDIR) \
@@ -236,12 +250,18 @@ $(VLIB_VERILATOR_OUTPUT): $(VLIB_SRC_V) $(VLIB_SRC_CXX) $(VLIB_PMU_SNAPSHOT_INC)
 	@mkdir -p $(VLIB_DIR_BUILDOBJ)
 	+$(VLIB_VERILATOR) $(VLIB_VERILATOR_FLAGS) $(VLIB_VERILATOR_INPUT)
 
+ifeq ($(UNAME_S),Darwin)
+VLIB_GVM_RPATH_FLAGS = -Wl,-rpath,$(abspath $(GVM_REF_DIR))
+else
+VLIB_GVM_RPATH_FLAGS = -Wl,--enable-new-dtags -Wl,-rpath,'$$ORIGIN'
+endif
+
 $(VLIB_TARGET): $(VLIB_VERILATOR_OUTPUT)
 	$(CXX) $(VLIB_CXXFLAGS) $(VLIB_LDFLAGS) -shared -o $@ \
 	  $(VLIB_OBJ_EXPORT) \
 	  $(VLIB_DIR_BUILDOBJ)/libVdut.a $(VLIB_DIR_BUILDOBJ)/libverilated.a \
 	  -lspdlog -lfmt -pthread -lpthread -lz $(LIBATOMIC) $(VLIB_LDLIBS) \
-	  -lgvmref -L$(GVM_REF_DIR) -Wl,--enable-new-dtags -Wl,-rpath,'$$ORIGIN'
+	  -lgvmref -L$(GVM_REF_DIR) $(VLIB_GVM_RPATH_FLAGS)
 	ln -sf $(abspath $(VLIB_TARGET)) $(VLIB_DIR_BUILD)/libVentusGVM.so
 
 lib: $(VLIB_TARGET)
