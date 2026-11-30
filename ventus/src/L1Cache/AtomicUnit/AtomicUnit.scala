@@ -96,12 +96,13 @@ class ResTable (implicit p:Parameters)extends DCacheModule{
   // +----------+---+---+---+----+------+
 
   val i = 0
+  val hasMatch = blockAddrMatch.asUInt.orR
   for(i <- 0 until NResTabEntry){
     blockAddrMatch(i) := (io.checkAddr.bits.a_addr === resTable(i)) && resTableValid(i)
   }
-  isoverlapMask := (ReqMaskPerWord.asUInt & resTableMask(matchEntry)).orR
+  isoverlapMask := hasMatch && (ReqMaskPerWord.asUInt & resTableMask(matchEntry)).orR
   when(io.resOpcode === 3.U && io.checkAddr.valid){ // LR
-    when(blockAddrMatch.reduce(_|_)){
+    when(hasMatch){
       resTableMask(matchEntry) := ReqMaskPerWord.asUInt | resTableMask(matchEntry) // merge the mask
       wrPtr := wrPtr
     }.otherwise{
@@ -110,14 +111,14 @@ class ResTable (implicit p:Parameters)extends DCacheModule{
       wrPtr := wrPtrn
     }
   }.elsewhen((io.resOpcode === 1.U || io.resOpcode === 2.U) && io.checkAddr.valid){ // SC
-    when(blockAddrMatch.reduce(_|_)){
+    when(hasMatch){
       resTableMask(matchEntry) := ~ReqMaskPerWord.asUInt & resTableMask(matchEntry) // clear the mask
       wrPtr := wrPtr
     }.otherwise{
       wrPtr := wrPtr
     }
   }
-  io.SCSuccess := RegNext(isoverlapMask && (io.resOpcode === 1.U)) || (isoverlapMask && (io.resOpcode === 1.U))
+  io.SCSuccess := isoverlapMask && (io.resOpcode === 1.U)
 }
 
 class nxtPtrGen (depth_tab: Int) extends Module{
