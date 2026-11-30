@@ -210,8 +210,10 @@ class Scheduler(params: InclusiveCacheParameters_lite) extends Module
     }}
   }
 
+  // Guard with tagMatches(i) and !flush so OHToUInt(0)==0 on non-matching misses,
+  // hits, or flushes cannot falsely mark MSHR 0 as mixed.
   mshrs.zipWithIndex.foreach { case (m, i) =>
-    m.io.mixed:= directory.io.result.valid&& (OHToUInt(tagMatches)===i.asUInt) && (directory.io.result.bits.opcode=/= m.io.status.opcode)
+    m.io.mixed:= directory.io.result.valid && !directory.io.result.bits.flush && tagMatches(i) && (directory.io.result.bits.opcode=/= m.io.status.opcode)
   }
 
   requests.io.push.valid      := directory.io.result.valid && (!directory.io.result.bits.hit) && !directory.io.result.bits.flush
