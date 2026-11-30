@@ -106,9 +106,9 @@ class MemRspPipe(implicit p: Parameters) extends DCacheModule{
     io.memRspIsFlu := memRspisFlushOrInv && io.memRsp.valid
     io.tAAllocateWriteReq.valid := tAAllocateWriteReq_valid
     io.tAAllocateWriteReq.bits.setIdx := io.memRsp.bits.d_source(SetIdxBits-1,0)
-    io.MSHRMissRsp.valid := io.memRsp.valid && memRspisRead
+    io.MSHRMissRsp.valid := io.memRsp.valid && memRspisRead && MemRsp_pipeReg_st0_st1.enq.ready
     io.MSHRMissRsp.bits.instrId := idx_st0
-    io.SMSHRMissRsp.valid := io.memRsp.valid && memRspisSpecial
+    io.SMSHRMissRsp.valid := io.memRsp.valid && memRspisSpecial && MemRsp_pipeReg_st0_st1.enq.ready
     io.SMSHRMissRsp.bits.instrId := idx_st0
 
     io.RTABUpdateReq.bits.mshrIdx := idx_st0
