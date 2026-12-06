@@ -252,20 +252,22 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
   param_wire_alt := Mux(reg_save.ctrl.alu_fn===FN_SWAP,15.U,Mux(reg_save.ctrl.alu_fn===FN_AMOADD,0.U,Mux(reg_save.ctrl.alu_fn===FN_XOR,1.U,
     Mux(reg_save.ctrl.alu_fn===FN_AND,3.U,Mux(reg_save.ctrl.alu_fn===FN_OR,2.U,Mux(reg_save.ctrl.alu_fn===FN_MIN,4.U,
     Mux(reg_save.ctrl.alu_fn===FN_MAX,5.U,Mux(reg_save.ctrl.alu_fn===FN_MINU,6.U,Mux(reg_save.ctrl.alu_fn===FN_MAXU,7.U,1.U)))))))))
-  val param_wire=Wire(UInt(4.W))
+  val atomic_op = Mux(reg_save.ctrl.alu_fn === FN_ADD, reg_save.ctrl.mem_cmd(1).asUInt, 2.U(3.W))
+  val atomic_param = Mux(reg_save.ctrl.alu_fn === FN_ADD, 1.U(4.W), param_wire_alt)
+  val param_wire = Wire(UInt(4.W))
   when(reg_save.ctrl.atomic){
-    when(reg_save.ctrl.aq &&reg_save.ctrl.rl){
-      opcode_wire :=Mux(state===s_dcache_2,3.U,Mux(state===s_dcache_1,2.U,3.U))
-      param_wire :=Mux(state===s_dcache_2,0.U,Mux(state===s_dcache_1,param_wire_alt,0.U))
+    when(reg_save.ctrl.aq && reg_save.ctrl.rl){
+      opcode_wire := Mux(state === s_dcache_1, atomic_op, 3.U)
+      param_wire  := Mux(state === s_dcache_1, atomic_param, 0.U)
     }.elsewhen(reg_save.ctrl.aq){
-      opcode_wire :=Mux(state===s_dcache_1,2.U,3.U)
-      param_wire :=Mux(state===s_dcache_1,param_wire_alt,0.U)
+      opcode_wire := Mux(state === s_dcache_1, atomic_op, 3.U)
+      param_wire  := Mux(state === s_dcache_1, atomic_param, 0.U)
     }.elsewhen(reg_save.ctrl.rl){
-      opcode_wire :=Mux(state===s_dcache_1,3.U,2.U)
-      param_wire :=Mux(state===s_dcache_1,0.U,param_wire_alt)
+      opcode_wire := Mux(state === s_dcache_1, 3.U, atomic_op)
+      param_wire  := Mux(state === s_dcache_1, 0.U, atomic_param)
     }.otherwise{
-      opcode_wire := Mux(reg_save.ctrl.alu_fn===FN_ADD,reg_save.ctrl.mem_cmd(1),2.U) //todo should consider lr/sc
-      param_wire :=param_wire_alt
+      opcode_wire := atomic_op
+      param_wire  := atomic_param
     }
   }.elsewhen(reg_save.ctrl.fence){
     opcode_wire :=3.U
@@ -284,7 +286,8 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
   (0 until num_thread).foreach(x => {
     io.to_dcache.bits.perLaneAddr(x).blockOffset := blockOffset(x)
     io.to_dcache.bits.perLaneAddr(x).wordOffset1H := wordOffset1H(x)
-    io.to_dcache.bits.perLaneAddr(x).activeMask := Mux(reg_save.ctrl.atomic,reg_save.mask(x)&& (x.asUInt===PriorityEncoder(reg_save.mask.asUInt)),
+    io.to_dcache.bits.perLaneAddr(x).activeMask := Mux(reg_save.ctrl.atomic,
+      (opcode_wire =/= 3.U) && reg_save.mask(x) && (x.asUInt === PriorityEncoder(reg_save.mask.asUInt)),
       reg_save.mask(x) && (addr(x)(xLen-1, xLen-1-dcache_TagBits+1)===tag && addr(x)(xLen-1-dcache_TagBits, xLen-1-dcache_TagBits-dcache_SetIdxBits+1)===setIdx)
     )
 
@@ -385,11 +388,6 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
         reg_save.ctrl.mem_cmd := 1.U
       }.elsewhen(io.from_fifo.fire){ // Next: s_save
         reg_save := io.from_fifo.bits   // save data
-        when(io.from_fifo.bits.ctrl.atomic){
-          reg_save.ctrl.aq := true.B
-        }.otherwise{
-          reg_save.ctrl.aq:=io.from_fifo.bits.ctrl.aq
-        }
         reg_save.mask := Mux(io.from_fifo.bits.ctrl.isvec, io.from_fifo.bits.mask, VecInit((1.U(num_thread.W)).asBools))
       }.otherwise{reg_save := RegInit(0.U.asTypeOf(new vExeData))}
     }
@@ -410,7 +408,21 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
       }
     }
     is (s_dcache){
-      when(io.to_dcache.fire){                                      // request is sent
+      when(io.to_dcache.fire && !(reg_save.ctrl.atomic && (reg_save.ctrl.aq || reg_save.ctrl.rl))){
+        reg_save.mask := mask_next
+      }.otherwise{
+        reg_save.mask := reg_save.mask
+      }
+    }
+    is (s_dcache_1){
+      when(io.to_dcache.fire && !(reg_save.ctrl.aq && reg_save.ctrl.rl)){
+        reg_save.mask := mask_next
+      }.otherwise{
+        reg_save.mask := reg_save.mask
+      }
+    }
+    is (s_dcache_2){
+      when(io.to_dcache.fire){
         reg_save.mask := mask_next
       }.otherwise{
         reg_save.mask := reg_save.mask
