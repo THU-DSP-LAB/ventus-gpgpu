@@ -72,7 +72,7 @@ class WarpSchedulerBarrierMemoryTest extends AnyFreeSpec with ChiselScalatestTes
     }
   }
 
-  "endprg remains independent of the barrier memory-drain rule" in {
+  "endprg waits for its warp's outstanding LSU requests" in {
     test(new WarpSchedulerBarrierHarness) { dut =>
       initialize(dut)
 
@@ -80,8 +80,12 @@ class WarpSchedulerBarrierMemoryTest extends AnyFreeSpec with ChiselScalatestTes
       dut.io.valid.poke(true.B)
       dut.io.endprg.poke(true.B)
       dut.io.wid.poke(wid.U)
-      dut.io.lsuIdle.poke(0.U)
 
+      val allIdle = (BigInt(1) << num_warp) - 1
+      dut.io.lsuIdle.poke((allIdle & ~(BigInt(1) << wid)).U)
+      dut.io.ready.expect(false.B)
+
+      dut.io.lsuIdle.poke((BigInt(1) << wid).U)
       dut.io.ready.expect(true.B)
     }
   }

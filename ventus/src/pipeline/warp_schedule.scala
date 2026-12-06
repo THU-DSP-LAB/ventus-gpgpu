@@ -56,11 +56,11 @@ class warp_scheduler extends Module{
   val final_warp_wid = RegInit(VecInit(Seq.fill(num_block)(0.U(depth_warp.W))))
   val final_rsp_valid = flush_done_pending
   io.branch.ready:= !io.flushCache.valid
-  val warp_control_is_barrier = io.warp_control.bits.ctrl.barrier &&
-    !io.warp_control.bits.ctrl.simt_stack_op
-  val barrier_memory_idle = io.lsu_idle(io.warp_control.bits.ctrl.wid)
+  val warp_control_needs_lsu_drain = io.warp_control.bits.ctrl.barrier ||
+    io.warp_control.bits.ctrl.simt_stack_op
+  val warp_memory_idle = io.lsu_idle(io.warp_control.bits.ctrl.wid)
   io.warp_control.ready:= !io.branch.fire & !io.flushCache.valid & !final_rsp_valid &
-    (!warp_control_is_barrier || barrier_memory_idle)
+    (!warp_control_needs_lsu_drain || warp_memory_idle)
   val warp_end=io.warp_control.fire&io.warp_control.bits.ctrl.simt_stack_op
 
   io.warpReq.ready:=true.B
@@ -116,6 +116,8 @@ class warp_scheduler extends Module{
   val warp_bar_exp=RegInit(VecInit(Seq.fill(num_block)(0.U(num_warp_in_a_block.W))))
   val warp_endprg_cnt = RegInit(VecInit(Seq.fill(num_block)(0.U(num_warp_in_a_block.W))))
   val warp_wg_valid = RegInit(VecInit(Seq.fill(num_block)(false.B)))
+  val wg_cnt_width = log2Ceil(num_warp_in_a_block + 1)
+  val warp_wg_remaining = RegInit(VecInit(Seq.fill(num_block)(0.U(wg_cnt_width.W))))
   val warp_endprg_mask_0 = WireInit(VecInit(Seq.fill(num_block)(false.B)))
   //val warp_bar_cur_next=warp_bar_cur
   //val warp_bar_exp_next=warp_bar_exp
@@ -126,8 +128,11 @@ class warp_scheduler extends Module{
   val new_wg_wf_count=io.warpReq.bits.CTAdata.dispatch2cu_wg_wf_count
   val end_wg_id=io.wg_id_tag(TAG_WIDTH-1, WF_ID_WIDTH)
   val end_wf_id=io.wg_id_tag(WF_ID_WIDTH-1, 0)
-  val ending_warp_mask = (1.U(num_warp_in_a_block.W) << warp_end_id).asUInt
+  val req_warp_mask = ((1.U(num_warp_in_a_block.W) << io.warpReq.bits.wid).asUInt)(num_warp_in_a_block - 1, 0)
+  val ending_warp_mask = ((1.U(num_warp_in_a_block.W) << warp_end_id).asUInt)(num_warp_in_a_block - 1, 0)
+  val new_wg_wf_count_init = Mux(new_wg_wf_count === 0.U, 1.U(wg_cnt_width.W), new_wg_wf_count.asTypeOf(UInt(wg_cnt_width.W)))
   val warp_end_is_last = warp_end && warp_wg_valid(end_wg_id) &&
+    (warp_wg_remaining(end_wg_id) === 1.U) &&
     ((warp_endprg_cnt(end_wg_id) & (~ending_warp_mask).asUInt) === 0.U)
   val immediate_rsp_valid = warp_end && !warp_end_is_last
   io.warpRsp.valid := final_rsp_valid || immediate_rsp_valid
@@ -150,7 +155,7 @@ class warp_scheduler extends Module{
   }
   warp_bar_lock:=warp_bar_belong.map(x=>x.orR)
   when(io.warp_control.fire&(!io.warp_control.bits.ctrl.simt_stack_op)){ //means barrrier
-    assert(barrier_memory_idle, "barrier accepted before the warp LSU drained")
+    assert(warp_memory_idle, "barrier accepted before the warp LSU drained")
     warp_bar_cur(end_wg_id):=warp_bar_cur(end_wg_id) | (1.U<<end_wf_id).asUInt
     warp_bar_data:=warp_bar_data | (1.U<<io.warp_control.bits.ctrl.wid).asUInt
     when((warp_bar_cur(end_wg_id) | (1.U<<end_wf_id).asUInt) === warp_bar_exp(end_wg_id)){
@@ -172,18 +177,31 @@ class warp_scheduler extends Module{
     }
   }
   // collect endprg in one wg and issue flush request
-  when(io.warpReq.fire){
-    warp_endprg_cnt(new_wg_id):=warp_endprg_cnt(new_wg_id) | (1.U<<io.warpReq.bits.wid).asUInt
-    warp_wg_valid(new_wg_id):=true.B
+  for (i <- 0 until num_block) {
+    val req_hit = io.warpReq.fire && (new_wg_id === i.U)
+    val end_hit = warp_end && (end_wg_id === i.U)
+    val cnt_after_req = Mux(req_hit, warp_endprg_cnt(i) | req_warp_mask, warp_endprg_cnt(i))
+    val cnt_next = Mux(end_hit, cnt_after_req & (~ending_warp_mask).asUInt, cnt_after_req)
+    when(req_hit || end_hit) {
+      warp_endprg_cnt(i) := cnt_next
+    }
+    when(req_hit && !warp_wg_valid(i)) {
+      warp_wg_valid(i) := true.B
+      warp_wg_remaining(i) := Mux(end_hit, new_wg_wf_count_init - 1.U, new_wg_wf_count_init)
+    }.elsewhen(end_hit) {
+      when(warp_wg_remaining(i) =/= 0.U) {
+        warp_wg_remaining(i) := warp_wg_remaining(i) - 1.U
+      }
+    }
   }
   when(warp_end){
-    warp_endprg_cnt(end_wg_id) := warp_endprg_cnt(end_wg_id) & (~(1.U<<warp_end_id)).asUInt
+    assert(warp_memory_idle, "endprg accepted before the warp LSU drained")
     when(warp_end_is_last){
       final_warp_wid(end_wg_id) := warp_end_id
     }
   }
   for(i<-0 until num_block){
-    warp_endprg_mask_0(i) := (warp_endprg_cnt(i).orR === false.B) && warp_wg_valid(i)
+    warp_endprg_mask_0(i) := (warp_endprg_cnt(i).orR === false.B) && (warp_wg_remaining(i) === 0.U) && warp_wg_valid(i)
   }
   val need_flush = warp_endprg_mask_0.asUInt.orR
   val flush_entry = PriorityEncoder(warp_endprg_mask_0.asUInt)
