@@ -62,7 +62,7 @@ class L2TlbStorage(SV: SVParam) extends Module with L2TlbParam {
       VecInit(Seq.fill(nWays)(0.U.asTypeOf(new AsidVBundle)))
     ))
   )
-  io.wAvail := Mux(io.write.valid, VecInit(AsidV(io.write.bits.windex).map(_.v)).asUInt, 0.U)
+  io.wAvail := Mux(io.write.valid, VecInit(AsidV(io.write.bits.windex).map(e => !e.v.asUInt.orR)).asUInt, 0.U)
 
   val s_idle :: s_reset :: Nil = Enum(2)
   val nState = WireInit(s_idle)
