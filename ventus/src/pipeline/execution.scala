@@ -110,6 +110,7 @@ class vMULexe extends Module{
 }
 
 class TCCtrlv2(xLen: Int, depth_warp: Int) extends FPUv2.TCCtrl(xLen, depth_warp){
+  val vecMask = Vec(num_thread, Bool())
   val spike_info=if(SPIKE_OUTPUT) Some(new InstWriteBack) else None
 }
 class vTCexe extends Module{
@@ -123,15 +124,14 @@ class vTCexe extends Module{
 
   val result_v=Module(new Queue(new WriteVecCtrl,1,pipe=true))
 
+  val tcctrl_i = Wire(new TCCtrlv2(xLen, depth_warp))
+  tcctrl_i.reg_idxw := io.in.bits.ctrl.reg_idxw
+  tcctrl_i.warpID := io.in.bits.ctrl.wid
+  tcctrl_i.vecMask := io.in.bits.mask
   if(SPIKE_OUTPUT){
-    val tcctrl_i = Wire(new TCCtrlv2(xLen, depth_warp))
     tcctrl_i.spike_info.get := io.in.bits.ctrl.spike_info.get
-    tcctrl_i.reg_idxw := io.in.bits.ctrl.reg_idxw
-    tcctrl_i.warpID := io.in.bits.ctrl.wid
-    tensor.io.in.bits.ctrl := tcctrl_i
   }
-  tensor.io.in.bits.ctrl.reg_idxw:=io.in.bits.ctrl.reg_idxw
-  tensor.io.in.bits.ctrl.warpID:=io.in.bits.ctrl.wid
+  tensor.io.in.bits.ctrl := tcctrl_i
   tensor.io.in.valid:=io.in.valid
   io.in.ready:=tensor.io.in.ready
   (0 until num_thread).foreach(x=>{
@@ -144,16 +144,16 @@ class vTCexe extends Module{
     result_v.io.enq.bits.wb_wvd_rd(x):=tensor.io.out.bits.data(x).result
   })
 
-  result_v.io.enq.bits.warp_id:=tensor.io.out.bits.ctrl.warpID
-  result_v.io.enq.bits.reg_idxw:=tensor.io.out.bits.ctrl.reg_idxw
+  val tcctrl_o = Wire(new TCCtrlv2(xLen, depth_warp))
+  tcctrl_o := tensor.io.out.bits.ctrl
+  result_v.io.enq.bits.warp_id:=tcctrl_o.warpID
+  result_v.io.enq.bits.reg_idxw:=tcctrl_o.reg_idxw
   result_v.io.enq.bits.wvd:=tensor.io.out.valid
-  result_v.io.enq.bits.wvd_mask.foreach(_:=true.B)
+  result_v.io.enq.bits.wvd_mask:=tcctrl_o.vecMask
   result_v.io.enq.valid:=tensor.io.out.valid
   tensor.io.out.ready:=result_v.io.enq.ready
 
   if (SPIKE_OUTPUT) {
-    val tcctrl_o = Wire(new TCCtrlv2(xLen, depth_warp))
-    tcctrl_o := tensor.io.out.bits.ctrl
     result_v.io.enq.bits.spike_info.get := tcctrl_o.spike_info.get
   }
 
