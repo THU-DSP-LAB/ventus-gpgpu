@@ -51,6 +51,7 @@ class DCacheCoreReqPipeHazardHarness(implicit p: Parameters) extends Module {
   pipe.io.tA_Hit_st1.tag := 0.U
   pipe.io.tA_dirtyTag_st1 := 0.U
   pipe.io.tA_dirtyMask_st1 := Fill(dcache_BlockWords * BytesOfWord, 1.U)
+  pipe.io.tA_hitDirtyMask_st1 := Fill(dcache_BlockWords * BytesOfWord, 1.U)
   pipe.io.MSHR_ProbeStatus := 0.U.asTypeOf(pipe.io.MSHR_ProbeStatus)
   pipe.io.SMSHR_ProbeStatus := 0.U.asTypeOf(pipe.io.SMSHR_ProbeStatus)
   pipe.io.WSHR_CheckResult := 0.U.asTypeOf(pipe.io.WSHR_CheckResult)

@@ -29,6 +29,11 @@ class WshrMemReqV2 extends DCacheMemReq {
   val Asid = if(MMU_ENABLED) Some(UInt(asidLen.W)) else None
 }
 
+class RtabWshrTrack(rtabIdxBits: Int) extends Bundle {
+  val valid = Bool()
+  val rtabIdx = UInt(rtabIdxBits.W)
+}
+
 class DCachePerfCounters extends Bundle {
   val totalReq = UInt(64.W)
   val readReq = UInt(64.W)
@@ -98,7 +103,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // 注: 治标 (降低触发概率)，不治本 (MemRspPipe FSM 缺陷封存)。
   val memRsp_Q = Module(new Queue(new DCacheMemRsp,entries = 8,flow=false,pipe=false))
   val memReq_Q = Module(new Queue(new WshrMemReqV2,entries = 32,flow=false,pipe=false))
-  val RTAB_pushedIdx_st2 = Module(new Queue(UInt(NRTABs.W),entries = 8,flow=false,pipe=false))
+  val RTAB_pushedIdx_st2 = Module(new Queue(new RtabWshrTrack(log2Up(NRTABs)), entries = 32, flow = false, pipe = false))
   val MemReqArb = Module(new Arbiter(new WshrMemReqV2, 2))
   val CoreReqArb = Module(new Arbiter(new DCacheCoreReq, 2))
   val dirtyReplaceMemReq = Wire(new WshrMemReqV2)
@@ -223,6 +228,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   coreReqPipe.io.tA_dirtyTag_st1   := TagAccess.io.dirtyTag_st1.get
   // bfs4096-001 fix: 透传 byte 级 dirty mask 给 CoreReqPipe（flush/invalidate 走 PutPartialData）。
   coreReqPipe.io.tA_dirtyMask_st1  := TagAccess.io.dirtyMask_st1
+  coreReqPipe.io.tA_hitDirtyMask_st1 := TagAccess.io.hit_dirty_mask_st1
   coreReqPipe.io.MSHR_ProbeStatus  := MshrAccess.io.probeOut_st1
   coreReqPipe.io.SMSHR_ProbeStatus := SMshrAccess.io.probeOut_st1
   coreReqPipe.io.WSHR_CheckResult  := WshrAccess.io.checkresult
@@ -303,9 +309,11 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // bfs4096-009 fix: 真实 fill commit 给 RTAB ReadMissFillWait per-entry sticky fillCommitted
   ReplayTable.io.fillCommit_valid     := memRspPipe.io.dAmemRsp_wReq_valid
   ReplayTable.io.fillCommit_blockAddr := memRspPipe.io.dAmemRsp_wReq_blockAddr
-  ReplayTable.io.pushedWSHRIdxUpdate.valid := WshrAccess.io.pushReq.valid
+  ReplayTable.io.pushedWSHRIdxUpdate.valid := WshrAccess.io.pushReq.valid &&
+    RTAB_pushedIdx_st2.io.deq.valid &&
+    RTAB_pushedIdx_st2.io.deq.bits.valid
   ReplayTable.io.pushedWSHRIdxUpdate.bits.wshrIdx  := WshrAccess.io.pushedIdx
-  ReplayTable.io.pushedWSHRIdxUpdate.bits.RTABIdx  := RTAB_pushedIdx_st2.io.deq.bits
+  ReplayTable.io.pushedWSHRIdxUpdate.bits.RTABIdx  := RTAB_pushedIdx_st2.io.deq.bits.rtabIdx
 
 
   // dAmemRsp_wReq       
@@ -333,10 +341,14 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   MemReqArb.io.in(0).bits := dirtyReplaceMemReq
   replaceMemReqFire := MemReqArb.io.in(0).fire
   memReq_Q.io.enq <> MemReqArb.io.out
-  // todo NOT right!!
-  RTAB_pushedIdx_st2.io.enq.valid := MemReqArb.io.out.valid
-  RTAB_pushedIdx_st2.io.enq.bits  := ReplayTable.io.RTABpushedIdx
-  RTAB_pushedIdx_st2.io.deq.ready := memReq_Q.io.deq.ready
+  val isRtabWshrPush_st2 = MemReqArb.io.in(1).fire &&
+    coreReqPipe.io.Req_st1_RTAB.valid &&
+    (coreReqPipe.io.Req_st1_RTAB.bits.ReqType === UCacheHitDirty)
+  RTAB_pushedIdx_st2.io.enq.valid := MemReqArb.io.out.fire
+  RTAB_pushedIdx_st2.io.enq.bits.valid := isRtabWshrPush_st2
+  RTAB_pushedIdx_st2.io.enq.bits.rtabIdx := ReplayTable.io.RTABpushedIdx
+  RTAB_pushedIdx_st2.io.deq.ready := memReq_Q.io.deq.fire
+  assert(!MemReqArb.io.out.fire || RTAB_pushedIdx_st2.io.enq.ready, "RTAB_pushedIdx_st2 out of sync with memReq_Q")
   // bfs4096-001 partial-write clobber fix: 改用 PutPartialData + 字节级 mask。
   // 旧实现用 PutFullData + 全 1 mask，会让某 SM 的整行写回覆盖别的 SM 在同一
   // cacheline 不同 byte 上合法写入的内容（多 SM 共享 cacheline 时累积污染）。

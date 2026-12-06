@@ -80,6 +80,7 @@ class L1TagAccess(set: Int, way: Int, tagBits: Int, AsidBits: Int, readOnly: Boo
     val dirtyMask_st1 = Output(UInt((dcache_BlockWords * BytesOfWord).W))
     // 分配写要替换的 cacheline 的 dirty mask
     val replace_dirty_mask_st1 = Output(UInt((dcache_BlockWords * BytesOfWord).W))
+    val hit_dirty_mask_st1 = Output(UInt((dcache_BlockWords * BytesOfWord).W))
     // bfs4096-002 fix iter1: ST1 cycle 真有新 dispatch 的严格 gate（= deq.valid）。
     // 用于 dirtyMaskWriteArb.in(1).valid，防止 cache_hit/probeIsWrite_st1 在 deq.bits
     // 持续保持高电平时长期重写同一 set。详见下方对应注释 + checkpoint_3.md 迭代 1。
@@ -111,6 +112,7 @@ class L1TagAccess(set: Int, way: Int, tagBits: Int, AsidBits: Int, readOnly: Boo
 
     // ***** tag_array::has_dirty *****
   //val hasDirty_st0 = Wire(Bool())
+  io.hit_dirty_mask_st1 := 0.U
   if(!readOnly) {
     val setDirty = Wire(Vec(set, Bool()))
     val way_dirtyAfterValid = Wire(Vec(set, Vec(way, Bool())))
@@ -474,6 +476,7 @@ if(MMU_ENABLED) {
   val dirtyMaskOrBase      = Mux(hitWayCurrentlyDirty,
                                  dirtyMaskProbeResp(orBaseHeldWay),             // OR-base 用同一 held way 选
                                  0.U)
+  io.hit_dirty_mask_st1    := dirtyMaskOrBase
   dirtyMaskPerCL := (dirtyMaskPerCL_init.asUInt | dirtyMaskOrBase).asTypeOf(dirtyMaskPerCL)
   // The write port above uses the same held ST1 set/way as this OR-base.  The
   // probe response is captured before another client can move the shared SRAM
