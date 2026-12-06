@@ -186,7 +186,7 @@ object IDecodeLUT_IMF{
     CSRRWI-> List(N,N,N,B_N,N,N,CSR.W,N,A3_X,A2_X,A1_IMM,IMM_Z,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
     CSRRSI-> List(N,N,N,B_N,N,N,CSR.S,N,A3_X,A2_X,A1_IMM,IMM_Z,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
     CSRRCI-> List(N,N,N,B_N,N,N,CSR.C,N,A3_X,A2_X,A1_IMM,IMM_Z,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
-    CSRRSV-> List(N,N,N,B_N,N,N,CSR.S,N,A3_X,A2_X,A1_RS1,IMM_X,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
+    CSRRSV-> List(N,N,N,B_N,N,N,CSR.S,N,A3_X,A2_X,A1_RS1,IMM_X,MEM_X,FN_ADD,N,M_X,N,N,N,Y,N,N,N,N,N,N,N),
 
     FENCE->  List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_X,A1_X,IMM_I,MEM_X,FN_ADD,N,M_X,N,Y,N,N,N,N,Y,N,N,N,N),
     LW->     List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_IMM,A1_RS1,IMM_I,MEM_W,FN_ADD,N,M_XRD,N,N,N,N,N,N,Y,N,N,N,N),
@@ -601,10 +601,15 @@ class InstrDecodeV2 extends Module {
     c.mem_unsigned := s(16)
     c.fence := s(17)
     c.sfu := s(18)
-    c.wvd := s(19)
+    val csrAddr = io.inst(i)(31, 20)
+    val isVecCsrAddr = (csrAddr === CSR.global_id_x) || (csrAddr === CSR.global_id_y) || (csrAddr === CSR.global_id_z) ||
+      (csrAddr === CSR.local_id_x) || (csrAddr === CSR.local_id_y) || (csrAddr === CSR.local_id_z) ||
+      (csrAddr === CSR.global_linear_id)
+    val isVecCsr = c.csr.orR && isVecCsrAddr
+    c.wvd := Mux(c.csr.orR, isVecCsr, s(19).asBool)
     c.readmask := s(20) //read mode is mask - for mask bitwise opcode ; for custom load/store -> addr add type & opc A3_SD type
     c.writemask := 0.U//s(21) //write mode is mask - for mask bitwise opcode// c.writemask := s(21) //write mode is mask - for mask bitwise opcode
-    c.wxd := s(22)
+    c.wxd := Mux(c.csr.orR, !isVecCsr, s(22).asBool)
     c.tc := s(23)
     c.disable_mask := s(24)
     c.custom_signal_0 := s(25)
