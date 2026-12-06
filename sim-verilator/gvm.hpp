@@ -66,6 +66,7 @@ private:
   int doSingleInsnCmp();
   float fp32_atol = 1e-3f; // 浮点数比较的绝对误差
   float fp32_rtol = 1e-3f; // 浮点数比较的相对误差
+  bool fp32EqualWithinTol(uint32_t dut_bits, uint32_t ref_bits) const;
   int doRetireCmp();
   void clearInsnItem();
   void resetRetireInfo();

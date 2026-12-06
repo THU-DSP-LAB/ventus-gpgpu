@@ -4,6 +4,7 @@
 #include <map>
 #include <vector>
 #include <memory>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <spdlog/logger.h>
@@ -124,6 +125,31 @@ void gvm_t::setFatalMismatch(const std::string& msg) {
   fatal_mismatch_msg = msg;
   logger->error("GVM ERROR[FATAL]: {}", msg);
   std::abort();
+}
+
+static float bitsToFloat(uint32_t bits) {
+  float val = 0.0f;
+  std::memcpy(&val, &bits, sizeof(val));
+  return val;
+}
+
+bool gvm_t::fp32EqualWithinTol(uint32_t dut_bits, uint32_t ref_bits) const {
+  if (dut_bits == ref_bits) {
+    return true;
+  }
+  const float dut_val = bitsToFloat(dut_bits);
+  const float ref_val = bitsToFloat(ref_bits);
+  if (std::isnan(dut_val) || std::isnan(ref_val) ||
+      std::isinf(dut_val) || std::isinf(ref_val)) {
+    return false;
+  }
+  if (dut_val == 0.0f && ref_val == 0.0f) {
+    return std::signbit(dut_val) == std::signbit(ref_val);
+  }
+  const double diff = std::abs(static_cast<double>(dut_val) - static_cast<double>(ref_val));
+  const double tol = static_cast<double>(fp32_atol) +
+                     static_cast<double>(fp32_rtol) * std::abs(static_cast<double>(ref_val));
+  return diff <= tol;
 }
 
 bool gvm_t::isInsnCareCached(
@@ -666,7 +692,9 @@ int gvm_t::gvmStep() {
   if (fatal_mismatch) {
     return -1;
   }
-  doSingleInsnCmp();
+  if (doSingleInsnCmp() != 0 || fatal_mismatch) {
+    return -1;
+  }
   clearInsnItem(); // 删除已 retire 且已 single_insn_cmp 通过的指令条目
   resetRetireInfo(); // 重置 retire_info
   return fatal_mismatch ? -1 : 0;
@@ -872,20 +900,28 @@ void gvm_t::stepRef() {
             // 这样后续的分支指令看到相同的寄存器值，避免因微小浮点差异导致分支方向不同
             if (cur_insn.single_insn_cmp.dut_done
                 && isInsnCareCached(cur_insn.insn, fp32_vreg_insns, fp32_vreg_cache)) {
+              const bool reg_idx_same =
+                  (cur_insn.single_insn_cmp.dut_result.vreg_result.reg_idx ==
+                   cur_insn.single_insn_cmp.ref_result.vreg_result.reg_idx);
+              const bool mask_same = std::equal(
+                  cur_insn.single_insn_cmp.dut_result.vreg_result.mask.begin(),
+                  cur_insn.single_insn_cmp.dut_result.vreg_result.mask.begin() + warp_it->second.num_thread,
+                  cur_insn.single_insn_cmp.ref_result.vreg_result.mask.begin()
+              );
               bool need_fix = false;
-              bool has_real_error = false;
-              for (uint32_t i = 0; i < warp_it->second.num_thread; i++) {
-                if (cur_insn.single_insn_cmp.dut_result.vreg_result.mask[i]) {
-                  uint32_t dut_rd = cur_insn.single_insn_cmp.dut_result.vreg_result.rd[i];
-                  uint32_t ref_rd = cur_insn.single_insn_cmp.ref_result.vreg_result.rd[i];
-                  if (dut_rd != ref_rd) {
-                    float dut_val = *reinterpret_cast<float*>(&dut_rd);
-                    float ref_val = *reinterpret_cast<float*>(&ref_rd);
-                    if (std::abs(dut_val - ref_val) <= fp32_atol + fp32_rtol * std::abs(ref_val)) {
-                      need_fix = true;
-                    } else {
-                      has_real_error = true;
-                      break;
+              bool has_real_error = !(reg_idx_same && mask_same);
+              if (!has_real_error) {
+                for (uint32_t i = 0; i < warp_it->second.num_thread; i++) {
+                  if (cur_insn.single_insn_cmp.dut_result.vreg_result.mask[i]) {
+                    uint32_t dut_rd = cur_insn.single_insn_cmp.dut_result.vreg_result.rd[i];
+                    uint32_t ref_rd = cur_insn.single_insn_cmp.ref_result.vreg_result.rd[i];
+                    if (dut_rd != ref_rd) {
+                      if (fp32EqualWithinTol(dut_rd, ref_rd)) {
+                        need_fix = true;
+                      } else {
+                        has_real_error = true;
+                        break;
+                      }
                     }
                   }
                 }
@@ -1037,21 +1073,19 @@ int gvm_t::doSingleInsnCmp() {
                 insnIt->second.single_insn_cmp.dut_result.vreg_result.mask.begin() + warp.num_thread,
                 insnIt->second.single_insn_cmp.ref_result.vreg_result.mask.begin()
               );
-              if ((insnIt->second.single_insn_cmp.dut_result.vreg_result.mask
-                != insnIt->second.single_insn_cmp.ref_result.vreg_result.mask)
+              if ((insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx
+                != insnIt->second.single_insn_cmp.ref_result.vreg_result.reg_idx)
                 || (!mask_same))
               {
                 logger->error(fmt::format(
                   "GVM ERROR[VREG]: DUT and REF vreg insn result writeback mask or reg_idx mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
-                  "insn_type VREG, DUT reg_idx: {}, REF reg_idx: {}, DUT mask: {}, REF mask: {}, DUT reg_idx: {}, REF reg_idx: {}",
+                  "insn_type VREG, DUT reg_idx: {}, REF reg_idx: {}, DUT mask: {}, REF mask: {}",
                   warp.sm_id, warp.hardware_warp_id, warp.software_wg_id,
                   warp.software_warp_id, insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn,
                   insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx,
                   insnIt->second.single_insn_cmp.ref_result.vreg_result.reg_idx,
                   mask_to_string(insnIt->second.single_insn_cmp.dut_result.vreg_result.mask, warp.num_thread),
-                  mask_to_string(insnIt->second.single_insn_cmp.ref_result.vreg_result.mask, warp.num_thread),
-                  insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx,
-                  insnIt->second.single_insn_cmp.ref_result.vreg_result.reg_idx
+                  mask_to_string(insnIt->second.single_insn_cmp.ref_result.vreg_result.mask, warp.num_thread)
                 ));
                 insnIt->second.single_insn_cmp.cmp_pass = -1;
               } else {
@@ -1059,16 +1093,18 @@ int gvm_t::doSingleInsnCmp() {
                 for (uint32_t i = 0; i < warp.num_thread; i++) {
                   if (insnIt->second.single_insn_cmp.dut_result.vreg_result.mask[i]) {
                     if (is_fp32) {
-                      float dut_value = *reinterpret_cast<float*>(&insnIt->second.single_insn_cmp.dut_result.vreg_result.rd[i]);
-                      float ref_value = *reinterpret_cast<float*>(&insnIt->second.single_insn_cmp.ref_result.vreg_result.rd[i]);
-                      if (std::abs(dut_value - ref_value) > fp32_atol + fp32_rtol * std::abs(ref_value)) {
+                      uint32_t dut_bits = insnIt->second.single_insn_cmp.dut_result.vreg_result.rd[i];
+                      uint32_t ref_bits = insnIt->second.single_insn_cmp.ref_result.vreg_result.rd[i];
+                      if (!fp32EqualWithinTol(dut_bits, ref_bits)) {
+                        float dut_value = bitsToFloat(dut_bits);
+                        float ref_value = bitsToFloat(ref_bits);
                         logger->error(fmt::format(
                           "GVM ERROR[VREG_FP32]: DUT and REF vreg-float mismatch at sm_id {}, hardware_warp_id {}, software_wg_id {}, software_warp_id {}, dispatch_id {}, pc 0x{:08x}, insn 0x{:08x}, "
-                          "vreg_idx {}, vec_element_idx {}, DUT value: {}, REF value: {}",
+                          "vreg_idx {}, vec_element_idx {}, DUT value: {} (0x{:08x}), REF value: {} (0x{:08x})",
                           warp.sm_id, warp.hardware_warp_id, warp.software_wg_id, warp.software_warp_id,
                           insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn,
                           insnIt->second.single_insn_cmp.dut_result.vreg_result.reg_idx,
-                          i, dut_value, ref_value
+                          i, dut_value, dut_bits, ref_value, ref_bits
                         ));
                         insnIt->second.single_insn_cmp.cmp_pass = -1;
                       }
@@ -1100,6 +1136,14 @@ int gvm_t::doSingleInsnCmp() {
               insnIt->second.single_insn_cmp.cmp_pass = -2; // unknown insn type
               break;
             }
+          }
+          if (insnIt->second.single_insn_cmp.cmp_pass == -1) {
+            setFatalMismatch(fmt::format(
+              "single-instruction comparison mismatch at sm_id={}, hw_warp_id={}, sw_wg={}, sw_warp={}, dispatch_id={}, pc=0x{:08x}, insn=0x{:08x}",
+              warp.sm_id, warp.hardware_warp_id, warp.software_wg_id, warp.software_warp_id,
+              insnIt->second.dispatch_id, insnIt->second.pc, insnIt->second.insn
+            ));
+            return -1;
           }
           if (insnIt->second.single_insn_cmp.cmp_pass != 0) {
             it = warp.pending_single_insn_cmp_dispatch_ids.erase(it);
