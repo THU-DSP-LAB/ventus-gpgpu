@@ -81,6 +81,7 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
     val tA_dirtyTag_st1     = Input(UInt(TagBits.W))
     // bfs4096-001 partial-write clobber fix: byte-level dirty mask of the chosen flush victim
     val tA_dirtyMask_st1    = Input(UInt((BlockWords * BytesOfWord).W))
+    val tA_hitDirtyMask_st1 = Input(UInt((BlockWords * BytesOfWord).W))
     val tA_dirtyAsid_st1    = if(MMU_ENABLED) {Some(Input(UInt(asidLen.W)))} else None
     val MSHR_ProbeStatus    = Input(new MSHRprobeOut(NMshrEntry, NMshrSubEntry))
     val SMSHR_ProbeStatus   = Input(new SMSHRprobeOut(NMshrEntry))
@@ -647,13 +648,13 @@ class CoreReqPipe(implicit p: Parameters) extends DCacheModule{
   // evictMemReq_st1: uncached 请求如果命中 dirty cacheline，需要先把当前 cacheline 写回，
   // 再通过 RTAB / replay 机制重放原始 uncached 请求。
   // uncache hit dirty cacheline evict request
-  evictMemReq_st1.a_opcode := TLAOp_PutFull
+  evictMemReq_st1.a_opcode := TLAOp_PutPart
   evictMemReq_st1.a_param  := 0.U
   evictMemReq_st1.a_addr.get := Cat(CoreReq_pipeReg_st0_st1.deq.bits.Req.tag, CoreReq_pipeReg_st0_st1.deq.bits.Req.setIdx, 0.U((WordLength - TagBits - SetIdxBits).W))
   evictMemReq_st1.a_data := io.dA_data
   evictMemReq_st1.hasCoreRsp := false.B
   evictMemReq_st1.a_source := DontCare
-  evictMemReq_st1.a_mask := VecInit(Seq.fill(BlockWords)(Fill(BytesOfWord,1.U)))
+  evictMemReq_st1.a_mask := io.tA_hitDirtyMask_st1.asTypeOf(Vec(BlockWords, UInt(BytesOfWord.W)))
   evictMemReq_st1.spike_info.foreach(_ := DontCare )
   evictstateReg := evictReg_next
   evictMemReq_st1.coreRspInstrId := DontCare
