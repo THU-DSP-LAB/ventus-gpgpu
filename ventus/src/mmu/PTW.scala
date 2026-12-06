@@ -74,8 +74,8 @@ class PTE extends Bundle with SVParam{
   val PPN = UInt(ppnLen.W) // SV32: 22, SV39: 44
   val reserved2 = UInt(2.W)
   val flag = new FlagBundle()
-  def isPDE: Bool = flag.V && !flag.R && !flag.W
-  def isLeaf: Bool = flag.V && (flag.R || flag.W)
+  def isPDE: Bool = flag.V && !flag.R && !flag.W && !flag.X
+  def isLeaf: Bool = flag.V && !(!flag.R && flag.W) && (flag.R || flag.X)
 }
 
 import MMUParam._
