@@ -610,7 +610,7 @@ class InstrDecodeV2 extends Module {
     c.custom_signal_0 := s(25)
     c.reg_idx1 := Cat(regextInfo(i).regPrefix(1), io.inst(i)(19, 15))
     c.reg_idx2 := Cat(regextInfo(i).regPrefix(2), io.inst(i)(24, 20))
-    c.reg_idx3 := Mux(c.fp & !c.isvec, Cat(0.U(3.W),io.inst(i)(31, 27)), Cat(regextInfo(i).regPrefix(0) ,io.inst(i)(11, 7)))
+    c.reg_idx3 := Mux(c.fp & !c.isvec, Cat(regextInfo(i).regPrefix(3), io.inst(i)(31, 27)), Cat(regextInfo(i).regPrefix(0), io.inst(i)(11, 7)))
     c.reg_idxw := Cat(regextInfo(i).regPrefix(0), io.inst(i)(11, 7))
     c.imm_ext := Cat(regextInfo(i).isExtI, regextInfo(i).immHigh) // pack exti valid bit at MSB
     if (SPIKE_OUTPUT) {
