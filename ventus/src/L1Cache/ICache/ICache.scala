@@ -76,6 +76,44 @@ class ASourceRegBundle(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
   val spike_info=if(SPIKE_OUTPUT) Some(new cache_spike_info(SV.getOrElse(mmu.SV32))) else None
 }
 
+class ICacheTlbHandshakeBridge(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extends ICacheModule {
+  val sv = SV.getOrElse(mmu.SV32)
+  val io = IO(new Bundle {
+    val miss2mem = Flipped(DecoupledIO(new Bundle {
+      val blockAddr = UInt(bABits.W)
+      val instrId = UInt(log2Up(NMshrEntry).W)
+      val asid = UInt(asidLen.W)
+    }))
+    val TLBReq = DecoupledIO(new mmu.L1TlbReq(sv))
+    val TLBRsp = Flipped(DecoupledIO(new mmu.L1TlbRsp(sv)))
+    val memReq = DecoupledIO(new Bundle {
+      val a_addr = UInt(paLen.W)
+      val a_source = UInt((WIdBits + log2Up(NMshrEntry)).W)
+      val spike_info = if (SPIKE_OUTPUT) Some(new cache_spike_info(sv)) else None
+    })
+  })
+
+  val a_source_reg = Module(new Queue(new ASourceRegBundle(SV), 1, true, false))
+  io.TLBReq.valid := io.miss2mem.valid && a_source_reg.io.enq.ready
+  io.TLBReq.bits.vaddr := Cat(io.miss2mem.bits.blockAddr, 0.U((32 - bABits).W))
+  io.TLBReq.bits.asid := io.miss2mem.bits.asid
+  io.miss2mem.ready := io.TLBReq.ready && a_source_reg.io.enq.ready
+
+  a_source_reg.io.enq.valid := io.TLBReq.fire
+  a_source_reg.io.enq.bits.instrId := io.miss2mem.bits.instrId
+  a_source_reg.io.enq.bits.spike_info.foreach { left =>
+    left.pc := 0.U
+    left.vaddr := io.miss2mem.bits.blockAddr
+  }
+
+  a_source_reg.io.deq.ready := io.memReq.ready && io.TLBRsp.valid
+  io.TLBRsp.ready := io.memReq.ready && a_source_reg.io.deq.valid
+  io.memReq.bits.a_addr := io.TLBRsp.bits.paddr
+  io.memReq.bits.a_source := a_source_reg.io.deq.bits.instrId
+  io.memReq.valid := io.TLBRsp.valid && a_source_reg.io.deq.valid
+  io.memReq.bits.spike_info.foreach(_ := a_source_reg.io.deq.bits.spike_info.getOrElse(0.U))
+}
+
 class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extends ICacheModule{
   val io = IO(new ICacheExtInf(SV))
 
@@ -229,24 +267,19 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
  // io.memReq.bits.a_addr := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
  // io.memReq.bits.a_source := mshrAccess.io.miss2mem.bits.instrId
   if(MMU_ENABLED){
-    io.TLBReq.get.valid := mshrAccess.io.miss2mem.valid
-    io.TLBReq.get.bits.vaddr := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
-    io.TLBReq.get.bits.asid := mshrAccess.io.miss2mem.bits.ASID.get
-    mshrAccess.io.miss2mem.ready := io.TLBReq.get.ready
-    val a_source_reg = Module(new Queue(new ASourceRegBundle(SV),1,true,false))
-    a_source_reg.io.enq.valid := io.TLBReq.get.fire
-    a_source_reg.io.enq.bits.instrId := mshrAccess.io.miss2mem.bits.instrId
-    a_source_reg.io.enq.bits.spike_info.foreach{ left =>
-      left.pc := 0.U
-      left.vaddr := mshrAccess.io.miss2mem.bits.blockAddr
-    }
-    a_source_reg.io.deq.ready := io.memReq.ready && io.TLBRsp.get.valid
-    io.TLBRsp.get.ready := io.memReq.ready
-    io.memReq.bits.a_addr.get := io.TLBRsp.get.bits.paddr
-    io.memReq.bits.a_source := a_source_reg.io.deq.bits.instrId
-    io.memReq.valid := io.TLBRsp.get.valid && a_source_reg.io.deq.valid
-    io.memReq.bits.spike_info.foreach( _ := a_source_reg.io.deq.bits.spike_info.getOrElse(0.U) )
-
+    val tlbBridge = Module(new ICacheTlbHandshakeBridge(SV))
+    tlbBridge.io.miss2mem.valid := mshrAccess.io.miss2mem.valid
+    tlbBridge.io.miss2mem.bits.blockAddr := mshrAccess.io.miss2mem.bits.blockAddr
+    tlbBridge.io.miss2mem.bits.instrId := mshrAccess.io.miss2mem.bits.instrId
+    tlbBridge.io.miss2mem.bits.asid := mshrAccess.io.miss2mem.bits.ASID.get
+    mshrAccess.io.miss2mem.ready := tlbBridge.io.miss2mem.ready
+    io.TLBReq.get <> tlbBridge.io.TLBReq
+    tlbBridge.io.TLBRsp <> io.TLBRsp.get
+    io.memReq.valid := tlbBridge.io.memReq.valid
+    io.memReq.bits.a_addr.get := tlbBridge.io.memReq.bits.a_addr
+    io.memReq.bits.a_source := tlbBridge.io.memReq.bits.a_source
+    io.memReq.bits.spike_info.foreach(_ := tlbBridge.io.memReq.bits.spike_info.getOrElse(0.U))
+    tlbBridge.io.memReq.ready := io.memReq.ready
   } else {
     mshrAccess.io.miss2mem.ready := io.memReq.ready
     io.memReq.bits.a_addr.get := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
