@@ -25,9 +25,12 @@ class L1TlbEntry(SV: SVParam) extends Bundle with L1TlbParam {
 class L1TlbReq(SV: SVParam) extends Bundle{
   val asid = UInt(SV.asidLen.W)
   val vaddr = UInt(SV.vaLen.W)
+  val isWrite = Bool()
+  val isExec = Bool()
 }
 class L1TlbRsp(SV: SVParam) extends Bundle{
   val paddr = UInt(SV.paLen.W)
+  val fault = Bool()
 }
 
 abstract class L1TlbIO(SV: SVParam, Debug: Boolean = true) extends Module{
@@ -44,17 +47,28 @@ abstract class L1TlbIO(SV: SVParam, Debug: Boolean = true) extends Module{
     val l2_rsp = Flipped(DecoupledIO(new Bundle{
       val ppn = UInt(SV.ppnLen.W)
       val flags = UInt(8.W)
+      val fault = Bool()
     }))
     val debug = if(Debug) Some(Output(new Bundle{
       val hit_cnt = UInt(20.W)
       val miss_cnt = UInt(20.W)
     })) else None
   })
+
+  protected def hasPermFault(flags: UInt, isWrite: Bool, isExec: Bool): Bool = {
+    val v = flags(0)
+    val r = flags(1)
+    val w = flags(2)
+    val x = flags(3)
+    val reservedRW = !r && w
+    !v || reservedRW || Mux(isExec, !x, Mux(isWrite, !w, !r))
+  }
 }
 
 class L1TlbAutoForward(SV: SVParam) extends L1TlbIO(SV, false){
   val tlb_req = RegInit(0.U.asTypeOf(io.in.bits))
   val tlb_rsp = RegInit(0.U(SV.paLen.W))
+  val tlb_fault = RegInit(false.B)
 
   val s_idle :: s_check :: s_l2tlb_req :: s_l2tlb_rsp :: s_reply :: Nil = Enum(5)
   val nState = WireInit(s_idle)
@@ -63,6 +77,7 @@ class L1TlbAutoForward(SV: SVParam) extends L1TlbIO(SV, false){
   io.l2_req.bits.asid := tlb_req.asid
   io.l2_req.bits.vpn := tlb_req.vaddr(SV.offsetLen-1, 0)
   io.out.bits.paddr := tlb_rsp
+  io.out.bits.fault := tlb_fault
   io.in.ready := cState === s_idle || cState === s_reply
   io.out.valid := cState === s_reply
   io.l2_req.valid := cState === s_l2tlb_req
@@ -82,8 +97,10 @@ class L1TlbAutoForward(SV: SVParam) extends L1TlbIO(SV, false){
     }
     is(s_l2tlb_rsp){
       when(io.l2_rsp.fire){
+        val isFault = io.l2_rsp.bits.fault || hasPermFault(io.l2_rsp.bits.flags, tlb_req.isWrite, tlb_req.isExec)
         nState := s_reply
-        tlb_rsp := Cat(io.l2_rsp.bits.ppn, tlb_req.vaddr(SV.offsetLen-1, 0))
+        tlb_fault := isFault
+        tlb_rsp := Mux(isFault, 0.U(SV.paLen.W), Cat(io.l2_rsp.bits.ppn, tlb_req.vaddr(SV.offsetLen-1, 0)))
       }.otherwise{ nState := s_l2tlb_rsp }
     }
     is(s_reply){
@@ -108,6 +125,7 @@ class L1TlbAutoReflect(SV: SVParam) extends L1TlbIO(SV, false){
   when(state === s_idle && io.in.fire) {
     state := s_reply
     reply.paddr := io.in.bits.vaddr
+    reply.fault := false.B
   }
   when(state === s_reply && io.out.fire) {
     state := s_idle
@@ -131,6 +149,7 @@ class L1TLB(SV: SVParam, nWays: Int, Debug: Boolean = true) extends L1TlbIO(SV, 
 
   val tlb_req = RegInit(0.U.asTypeOf(io.in.bits))
   val tlb_rsp = RegInit(0.U(SV.paLen.W))
+  val tlb_fault = RegInit(false.B)
 
   val hitVec = VecInit(storage.map{ x =>
     (x.asid === tlb_req.asid) && (x.vpn === SV.getVPN(tlb_req.vaddr)) && x.flags(0)
@@ -161,9 +180,12 @@ class L1TLB(SV: SVParam, nWays: Int, Debug: Boolean = true) extends L1TlbIO(SV, 
     }
     is(s_check){
       when(hit){
+        val hitEntry = storage(OHToUInt(hitVec))
+        val isFault = hasPermFault(hitEntry.flags, tlb_req.isWrite, tlb_req.isExec)
         nState := s_reply
         replace.access(OHToUInt(hitVec))
-        tlb_rsp := Cat(storage(OHToUInt(hitVec)).ppn, tlb_req.vaddr(SV.offsetLen-1, 0))
+        tlb_fault := isFault
+        tlb_rsp := Mux(isFault, 0.U(SV.paLen.W), Cat(hitEntry.ppn, tlb_req.vaddr(SV.offsetLen-1, 0)))
         hitCnt.inc
       }.otherwise{
         nState := s_l2tlb_req
@@ -177,12 +199,17 @@ class L1TLB(SV: SVParam, nWays: Int, Debug: Boolean = true) extends L1TlbIO(SV, 
     }
     is(s_l2tlb_rsp){
       when(io.l2_rsp.fire){
-        storage(refillWay).vpn := SV.getVPN(tlb_req.vaddr)
-        storage(refillWay).asid := tlb_req.asid
-        tlb_rsp := Cat(io.l2_rsp.bits.ppn, tlb_req.vaddr(SV.offsetLen-1, 0))
-        storage(refillWay).ppn := io.l2_rsp.bits.ppn
-        storage(refillWay).flags := io.l2_rsp.bits.flags
-        replace.access(refillWay)
+        val ptwFault = io.l2_rsp.bits.fault || !io.l2_rsp.bits.flags(0) || (!io.l2_rsp.bits.flags(1) && io.l2_rsp.bits.flags(2))
+        val isFault = ptwFault || hasPermFault(io.l2_rsp.bits.flags, tlb_req.isWrite, tlb_req.isExec)
+        when(!ptwFault){
+          storage(refillWay).vpn := SV.getVPN(tlb_req.vaddr)
+          storage(refillWay).asid := tlb_req.asid
+          storage(refillWay).ppn := io.l2_rsp.bits.ppn
+          storage(refillWay).flags := io.l2_rsp.bits.flags
+          replace.access(refillWay)
+        }
+        tlb_fault := isFault
+        tlb_rsp := Mux(isFault, 0.U(SV.paLen.W), Cat(io.l2_rsp.bits.ppn, tlb_req.vaddr(SV.offsetLen-1, 0)))
         nState := s_reply
       }.otherwise{ nState := s_l2tlb_rsp }
     }
@@ -199,6 +226,7 @@ class L1TLB(SV: SVParam, nWays: Int, Debug: Boolean = true) extends L1TlbIO(SV, 
   }
   io.out.valid := cState === s_reply
   io.out.bits.paddr := tlb_rsp
+  io.out.bits.fault := tlb_fault
   io.l2_req.valid := cState === s_l2tlb_req
   //io.l2_req.bits.ptbr := tlb_req.ptbr
   io.l2_req.bits.asid := tlb_req.asid

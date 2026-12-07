@@ -17,6 +17,8 @@ class L1TlbReq(SV: SVParam) extends Bundle {
   val asid = UInt(SV.asidLen.W)
   //val ptbr = UInt(SV.xLen.W)
   val vaddr = UInt(SV.vaLen.W)
+  val isWrite = Bool()
+  val isExec = Bool()
 }
 
 class L2TlbReq_Single(SV: SVParam) extends Bundle {
@@ -28,6 +30,7 @@ class L2TlbReq_Single(SV: SVParam) extends Bundle {
 class L2TlbRsp_Single(SV: SVParam) extends Bundle {
   val ppn = UInt(SV.ppnLen.W)
   val flags = UInt(8.W)
+  val fault = Bool()
 }
 
 class L2TlbReqDriver[A <: MemboxS.BaseSV, B <: mmu.SVParam](SV: SVPair[A, B])(
@@ -75,7 +78,8 @@ class L2TlbReqDriver[A <: MemboxS.BaseSV, B <: mmu.SVParam](SV: SVPair[A, B])(
         rspPort.bits.poke(
           new L2TlbRsp_Single(SV32.device).Lit(
             _.ppn -> ppn.U,
-            _.flags -> 1.U
+            _.flags -> 0x0f.U,
+            _.fault -> false.B
           )
         )
       }
@@ -97,6 +101,7 @@ class L1Tlb_test
         }))
         val out = DecoupledIO(new Bundle {
           val paddr = UInt(SV.paLen.W)
+          val fault = Bool()
         })
         val l2_req = DecoupledIO(new L2TlbReq_Single(SV))
         val l2_rsp = Flipped(DecoupledIO(new L2TlbRsp_Single(SV)))
@@ -136,7 +141,8 @@ class L1Tlb_test
         // 构造响应
         d.io.l2_rsp.valid.poke(true.B)
         d.io.l2_rsp.bits.ppn.poke(ppn.U)
-        d.io.l2_rsp.bits.flags.poke(1.U) // 假设flags为0
+        d.io.l2_rsp.bits.flags.poke(0x0f.U)
+        d.io.l2_rsp.bits.fault.poke(false.B)
       } else {
         d.io.l2_rsp.valid.poke(false.B)
       }
@@ -184,7 +190,7 @@ class L1Tlb_test
 
         tlb_sender.add(req_list.map { a =>
           (new L1TlbReq(SV32.device))
-            .Lit(_.asid -> 1.U, _.vaddr -> a.U)
+            .Lit(_.asid -> 1.U, _.vaddr -> a.U, _.isWrite -> false.B, _.isExec -> false.B)
         })
 
         while (tlb_sender.send_list.nonEmpty && clock_cnt <= 200) {

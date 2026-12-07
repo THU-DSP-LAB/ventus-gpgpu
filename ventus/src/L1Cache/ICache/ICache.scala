@@ -232,6 +232,8 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
     io.TLBReq.get.valid := mshrAccess.io.miss2mem.valid
     io.TLBReq.get.bits.vaddr := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
     io.TLBReq.get.bits.asid := mshrAccess.io.miss2mem.bits.ASID.get
+    io.TLBReq.get.bits.isWrite := false.B
+    io.TLBReq.get.bits.isExec := true.B
     mshrAccess.io.miss2mem.ready := io.TLBReq.get.ready
     val a_source_reg = Module(new Queue(new ASourceRegBundle(SV),1,true,false))
     a_source_reg.io.enq.valid := io.TLBReq.get.fire
@@ -240,11 +242,12 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
       left.pc := 0.U
       left.vaddr := mshrAccess.io.miss2mem.bits.blockAddr
     }
-    a_source_reg.io.deq.ready := io.memReq.ready && io.TLBRsp.get.valid
-    io.TLBRsp.get.ready := io.memReq.ready
+    val tlbFault = io.TLBRsp.get.bits.fault
+    a_source_reg.io.deq.ready := (io.memReq.ready || tlbFault) && io.TLBRsp.get.valid
+    io.TLBRsp.get.ready := io.memReq.ready || tlbFault
     io.memReq.bits.a_addr.get := io.TLBRsp.get.bits.paddr
     io.memReq.bits.a_source := a_source_reg.io.deq.bits.instrId
-    io.memReq.valid := io.TLBRsp.get.valid && a_source_reg.io.deq.valid
+    io.memReq.valid := io.TLBRsp.get.valid && a_source_reg.io.deq.valid && !tlbFault
     io.memReq.bits.spike_info.foreach( _ := a_source_reg.io.deq.bits.spike_info.getOrElse(0.U) )
 
   } else {

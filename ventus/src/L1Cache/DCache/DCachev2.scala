@@ -392,7 +392,8 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   val cRspBlockedOrWshrFull = ((!coreReqPipe.io.st2_ready && memReq_Q.io.deq.bits.hasCoreRsp)
     || !WshrAccess.io.pushReq.ready) && memReqIsWrite_st3
   val wshrPass = !wshrProtect && !cRspBlockedOrWshrFull
-  val PushWshrValid = wshrPass && memReq_Q.io.deq.fire && memReqIsWrite_st3
+  val tlbFaultDrop = if(MMU_ENABLED) (waitTLB.get === 1.U && io.TLBRsp.get.valid && io.TLBRsp.get.bits.fault) else false.B
+  val PushWshrValid = wshrPass && memReq_Q.io.deq.fire && memReqIsWrite_st3 && !tlbFaultDrop
   // val WshrPushPopConflict = PushWshrValid && WshrAccess.io.popReq.valid
   // val wshrPushPopConflictReg = RegNext(WshrPushPopConflict)
     val pushReqbA = Wire(UInt((paLen - dcache_BlockOffsetBits - dcache_WordOffsetBits).W))//memReq_st3_addr.get >> (dcache_WordOffsetBits+dcache_BlockOffsetBits)
@@ -536,7 +537,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   }
   MMU_ENABLED match{
     case true =>{
-      memReq_Q.io.deq.ready := Mux(a_op_st3_isFlush,io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid,(waitTLB.get === 2.U) && (waitTLBnext.get === 0.U))
+      memReq_Q.io.deq.ready := Mux(a_op_st3_isFlush,io.memReq.get.ready && !memRspPipe.io.memRsp_coreRsp.valid,((waitTLB.get === 2.U) && (waitTLBnext.get === 0.U)) || tlbFaultDrop)
       waitTLBnext.get := waitTLB.get
       waitTLB.get := waitTLBnext.get
       when(waitTLB.get === 0.U){
@@ -548,7 +549,7 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
         }
       }.elsewhen(waitTLB.get === 1.U){
         when(io.TLBRsp.get.valid){
-          waitTLBnext.get := 2.U
+          waitTLBnext.get := Mux(io.TLBRsp.get.bits.fault, 0.U, 2.U)
         }.otherwise{
           waitTLBnext.get := waitTLB.get
         }
@@ -565,8 +566,10 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
       io.TLBReq.get.valid := memReq_Q.io.deq.valid && waitTLB.get === 0.U && !a_op_st3_isFlush
       io.TLBReq.get.bits.vaddr := memReq_Q.io.deq.bits.a_addr.get
       io.TLBReq.get.bits.asid := memReq_Q.io.deq.bits.Asid.get
+      io.TLBReq.get.bits.isWrite := memReqIsWrite_st3
+      io.TLBReq.get.bits.isExec := false.B
       memReq_st3_ready_tlb.get := io.TLBReq.get.ready && waitTLB.get === 0.U
-      memReq_st3_valid_tlb.get := io.TLBRsp.get.valid && waitTLB.get === 1.U
+      memReq_st3_valid_tlb.get := io.TLBRsp.get.valid && waitTLB.get === 1.U && !io.TLBRsp.get.bits.fault
 
       when(memReq_Q.io.deq.valid && (memReq_st3_ready_tlb.get || a_op_st3_isFlush)) {
         memReq_st3.a_data := memReq_Q.io.deq.bits.a_data
@@ -606,11 +609,12 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // 0-idle 1-wait TLB resp 2-issue memreq
 
   val memReqSetIdx_st2 = memReq_Q.io.deq.bits.a_addr.get(WordLength - TagBits -1,WordLength - TagBits - SetIdxBits)
-  when(memReqIsWrite_st3 && memReq_Q.io.deq.fire){
+  val memReq_launch = memReq_Q.io.deq.fire && !tlbFaultDrop
+  when(memReqIsWrite_st3 && memReq_launch){
     // write miss 的 TL source 要等真正 deq.fire、并拿到 WSHR pushedIdx 后才能最终确定。
     memReq_st3_source := Cat("d0".U, WshrAccess.io.pushedIdx, memReqSetIdx_st2)
     //memReq_st3.a_source := Cat("d0".U, 0.U((log2Up(NMshrEntry)-log2Up(NWshrEntry)).W), WshrAccess.io.pushedIdx, coreReq_st1.setIdx)
-  }.elsewhen(memReqIsRead_st3 && memReq_Q.io.deq.fire){
+  }.elsewhen(memReqIsRead_st3 && memReq_launch){
     // read miss / special miss 的 source 在入 memReq_Q 前就已确定；
     // 这里在真正 deq.fire 时锁存，保证它和当前 staged 的 addr / data 对齐。
     memReq_st3_source := memReq_Q.io.deq.bits.a_source
@@ -632,8 +636,8 @@ class DataCachev2(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extend
   // memReq_valid 表示 st3 launch buffer 当前是否持有一条尚未从 io.memReq 发走的请求。
   // memReq_Q.io.deq.fire 和 io.memReq.get.fire 可能错拍，因此不能直接把 deq.valid 透传到 io.memReq.get.valid。
   val memReq_valid = RegInit(false.B)
-  when(memReq_Q.io.deq.fire ^ io.memReq.get.fire){
-    memReq_valid := memReq_Q.io.deq.fire
+  when(memReq_launch ^ io.memReq.get.fire){
+    memReq_valid := memReq_launch
   }
   io.memReq.get.valid := memReq_valid
   io.perf.totalReq := totalReqCnt

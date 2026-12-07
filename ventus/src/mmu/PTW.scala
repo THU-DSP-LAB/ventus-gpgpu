@@ -249,7 +249,7 @@ class PTW(
         }.otherwise{ // mem wait -> page fault
           entries(i).cur_level := 0.U
           entries(i).ppns.foreach{ _ := 0.U }
-          entries(i).flags := VecInit(mem_rsp_data.map(_(7, 0)))
+          entries(i).flags.foreach{ _ := 0.U }
           entries(i).fault := true.B
           state(i) := s_fault
         }
