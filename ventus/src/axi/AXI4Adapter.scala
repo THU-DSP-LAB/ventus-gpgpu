@@ -62,9 +62,10 @@ class AXI4Adapter (params:  InclusiveCacheParameters_lite_withAXI) extends Modul
   val buffer_write_ready=RegInit(true.B)
   //transfer total_times
 
-  io.AXI_master_bundle.aw.valid := (io.l2cache_outa.bits.opcode === PutFullData) && io.l2cache_outa.valid
+  val is_write = io.l2cache_outa.bits.opcode === PutFullData || io.l2cache_outa.bits.opcode === PutPartialData
+  io.AXI_master_bundle.aw.valid := is_write && io.l2cache_outa.valid && !buffer_write_busy
 
-  io.AXI_master_bundle.ar.valid:=(io.l2cache_outa.bits.opcode === Get) && io.l2cache_outa.valid
+  io.AXI_master_bundle.ar.valid := (io.l2cache_outa.bits.opcode === Get) && io.l2cache_outa.valid && !buffer_read_busy
 
   io.AXI_master_bundle.ar.bits.addr := io.l2cache_outa.bits.address
   io.AXI_master_bundle.ar.bits.size:= (log2Up( params.AXI_params.dataBits/8)).asUInt
@@ -98,7 +99,7 @@ class AXI4Adapter (params:  InclusiveCacheParameters_lite_withAXI) extends Modul
   // buffer_read
   when( io.AXI_master_bundle.r.bits.last && io.AXI_master_bundle.r.fire ) {
     buffer_read_valid:= true.B
-  }.elsewhen(buffer_read_valid && buffer_read_ready){
+  }.elsewhen(buffer_read_valid && io.l2cache_outd.ready && !io.AXI_master_bundle.b.valid){
     buffer_read_valid:= false.B
   }
   buffer_read_busy:= counter_read=/= 0.U
@@ -134,7 +135,7 @@ class AXI4Adapter (params:  InclusiveCacheParameters_lite_withAXI) extends Modul
   }
 
 
-  buffer_write_busy:= write_busy_reg|| (counter_write=/=0.U && counter_write=/=(total_times-1).asUInt)
+  buffer_write_busy:= buffer_write_valid
   when(io.AXI_master_bundle.w.fire){
     when(io.AXI_master_bundle.w.bits.last){
       counter_write :=0.U
@@ -159,10 +160,10 @@ class AXI4Adapter (params:  InclusiveCacheParameters_lite_withAXI) extends Modul
   io.AXI_master_bundle.w.bits.strb:= buffer_write(counter_write).mask
 
   //read channel ready
-  io.AXI_master_bundle.r.ready:= Mux(buffer_read_valid,io.l2cache_outd.ready,true.B)
+  io.AXI_master_bundle.r.ready:= !buffer_read_valid || (io.l2cache_outd.ready && !io.AXI_master_bundle.b.valid)
 
   //response channel ready
-  io.AXI_master_bundle.b.ready:=true.B
+  io.AXI_master_bundle.b.ready:= io.l2cache_outd.ready
   //sinkD ignore response
   io.l2cache_outd.valid:= io.AXI_master_bundle.b.valid || buffer_read_valid
   io.l2cache_outd.bits.source:= Mux(io.AXI_master_bundle.b.valid,io.AXI_master_bundle.b.bits.id,buffer_read(0).asTypeOf(new BufferBundle_read(params)).id)
@@ -170,7 +171,7 @@ class AXI4Adapter (params:  InclusiveCacheParameters_lite_withAXI) extends Modul
   io.l2cache_outd.bits.data:=Mux(io.AXI_master_bundle.b.valid,0.U,buffer_read.map(_.asTypeOf(new BufferBundle_read(params)).data).asUInt)
   io.l2cache_outd.bits.size:= 0.U //todo undefined unused
   io.l2cache_outd.bits.param:= DontCare  //sourceA
-  io.l2cache_outa.ready:= !buffer_write_busy && io.AXI_master_bundle.aw.ready && !buffer_read_busy &&io.AXI_master_bundle.ar.ready//Mux(io.l2cache_outa.bits.opcode===PutFullData,!buffer_write_busy && io.AXI_master_bundle.aw.ready, !buffer_read_busy &&io.AXI_master_bundle.ar.ready)
+  io.l2cache_outa.ready:= Mux(is_write, !buffer_write_busy && io.AXI_master_bundle.aw.ready, !buffer_read_busy && io.AXI_master_bundle.ar.ready)
 
 
 
