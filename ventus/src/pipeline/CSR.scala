@@ -328,7 +328,27 @@ class CSRFile extends Module {
     }
   }
   when(io.CTA2csr.valid){
-    //是否应该清除原有的CSR配置？
+    // Scrub architectural per-warp CSR state when recycling a warp slot
+    frm := 0.U
+    NV := false.B
+    DZ := false.B
+    OF := false.B
+    UF := false.B
+    NX := false.B
+    rpc := 0.U
+    csr_print := 0.U
+    mscratch := 0.U
+    mepc := 0.U
+    mcause := 0.U
+    mtval := 0.U
+    MIE := false.B
+    MPIE := false.B
+    MTIP := false.B
+    MSIP := false.B
+    MEIP := false.B
+    MTIE := false.B
+    MSIE := false.B
+    MEIE := false.B
     wg_wf_count :=io.CTA2csr.bits.CTAdata.dispatch2cu_wg_wf_count
     wf_size_dispatch :=io.CTA2csr.bits.CTAdata.dispatch2cu_wf_size_dispatch
     sgpr_base_dispatch:=io.CTA2csr.bits.CTAdata.dispatch2cu_sgpr_base_dispatch
