@@ -262,7 +262,8 @@ class branch_join(val depth_stack: Int) extends Module{
     }
   }.elsewhen(opcode === 1.U && branch_ctl_buf.valid && popjump){
     thread_masks(warp_id) := popMask
-  } .elsewhen (io.initMask.valid) {
+  }
+  when (io.initMask.valid) {
     thread_masks(io.initMask.bits.warp_id) := io.initMask.bits.thread_mask
   }
   io.out_mask := thread_masks(io.input_wid)
