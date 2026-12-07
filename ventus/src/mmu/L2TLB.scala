@@ -200,6 +200,7 @@ class L2TlbRsp(SV: SVParam)(implicit param: Option[L1Cache.HasRVGParameters]) ex
   val id = TlbID.apply
   val ppn = UInt(SV.ppnLen.W)
   val flag = UInt(8.W)
+  val fault = Bool()
 }
 
 class L2TlbMemReq_Test(SV: SVParam, sectors: Int) extends Bundle{
@@ -338,7 +339,7 @@ class L2TLB(
     ptw_req.valid := cState === s_ptw_req
 
     ptw_rsp.ready := storage.io.ready && cState === s_ptw_rsp
-    storage.io.write.valid := RegNext(cState === s_ptw_rsp && ptw_rsp.fire) // s_ptw_rsp -> [s_reply]
+    storage.io.write.valid := RegNext(cState === s_ptw_rsp && ptw_rsp.fire && !ptw_rsp.bits.fault) // s_ptw_rsp -> [s_reply]
     storage.io.write.bits.waymask := UIntToOH(refillWay(i))
     storage.io.write.bits.wdata := refillData(i)
     storage.io.write.bits.windex := refillIndex(i)
@@ -377,6 +378,7 @@ class L2TLB(
           tlb_rsp.id := tlb_req.id
           tlb_rsp.ppn := storage_rsp(OHToUInt(hitVec)).ppns(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex)
           tlb_rsp.flag := storage_rsp(OHToUInt(hitVec)).flags(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex)
+          tlb_rsp.fault := false.B
           nState := s_reply
         }.otherwise{
           nState := s_ptw_req
@@ -393,14 +395,17 @@ class L2TLB(
       }
       is(s_ptw_rsp){
         when(ptw_rsp.fire){
-          refillIndex(i) := tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).setIndex
-          refillData(i).ppns := ptw_rsp.bits.ppns
-          refillData(i).flags := ptw_rsp.bits.flags
-          replace(i).access(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).setIndex, refillWay(i))
+          when(!ptw_rsp.bits.fault){
+            refillIndex(i) := tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).setIndex
+            refillData(i).ppns := ptw_rsp.bits.ppns
+            refillData(i).flags := ptw_rsp.bits.flags
+            replace(i).access(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).setIndex, refillWay(i))
+          }
 
           tlb_rsp.id := tlb_req.id
-          tlb_rsp.ppn := ptw_rsp.bits.ppns(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex)
-          tlb_rsp.flag := ptw_rsp.bits.flags(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex)
+          tlb_rsp.ppn := Mux(ptw_rsp.bits.fault, 0.U, ptw_rsp.bits.ppns(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex))
+          tlb_rsp.flag := Mux(ptw_rsp.bits.fault, 0.U, ptw_rsp.bits.flags(tlb_req.vpn.asTypeOf(vpnL2TlbBundle(SV)).sectorIndex))
+          tlb_rsp.fault := ptw_rsp.bits.fault
           nState := s_reply
         }.otherwise{ nState := s_ptw_rsp }
       }

@@ -294,13 +294,15 @@ class GPGPU_top(implicit p: Parameters, FakeCache: Boolean = false, SV: Option[m
         in.ready := out.ready
         out
       }
-      def genXbarRsp(in: DecoupledIO[L2TlbRsp]): DecoupledIO[Bundle{val ppn: UInt; val flags: UInt}] = {
+      def genXbarRsp(in: DecoupledIO[L2TlbRsp]): DecoupledIO[Bundle{val ppn: UInt; val flags: UInt; val fault: Bool}] = {
         val out = Wire(DecoupledIO(new Bundle{
           val ppn = UInt(SV.get.ppnLen.W)
           val flags = UInt(8.W)
+          val fault = Bool()
         }))
         out.bits.ppn := in.bits.ppn
         out.bits.flags := in.bits.flag
+        out.bits.fault := in.bits.fault
         out.valid := in.valid
         in.ready := out.ready
         out
@@ -646,6 +648,7 @@ class SM_wrapper(FakeCache: Boolean = false, SV: Option[mmu.SVParam] = None) ext
     val l2tlbRsp = if(MMU_ENABLED) Some(Flipped(Vec(num_cache_in_sm, DecoupledIO(new Bundle{
       val ppn = UInt(SV.getOrElse(mmu.SV32).ppnLen.W)
       val flags = UInt(8.W)
+      val fault = Bool()
     })))) else None
     val icache_invalidate = Input(Bool())
     //val inst_cnt = if(INST_CNT) Some(Output(UInt(32.W))) else None
