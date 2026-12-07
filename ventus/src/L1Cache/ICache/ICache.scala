@@ -76,6 +76,44 @@ class ASourceRegBundle(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
   val spike_info=if(SPIKE_OUTPUT) Some(new cache_spike_info(SV.getOrElse(mmu.SV32))) else None
 }
 
+class ICacheTlbHandshakeBridge(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extends ICacheModule {
+  val sv = SV.getOrElse(mmu.SV32)
+  val io = IO(new Bundle {
+    val miss2mem = Flipped(DecoupledIO(new Bundle {
+      val blockAddr = UInt(bABits.W)
+      val instrId = UInt(log2Up(NMshrEntry).W)
+      val asid = UInt(asidLen.W)
+    }))
+    val TLBReq = DecoupledIO(new mmu.L1TlbReq(sv))
+    val TLBRsp = Flipped(DecoupledIO(new mmu.L1TlbRsp(sv)))
+    val memReq = DecoupledIO(new Bundle {
+      val a_addr = UInt(paLen.W)
+      val a_source = UInt((WIdBits + log2Up(NMshrEntry)).W)
+      val spike_info = if (SPIKE_OUTPUT) Some(new cache_spike_info(sv)) else None
+    })
+  })
+
+  val a_source_reg = Module(new Queue(new ASourceRegBundle(SV), 1, true, false))
+  io.TLBReq.valid := io.miss2mem.valid && a_source_reg.io.enq.ready
+  io.TLBReq.bits.vaddr := Cat(io.miss2mem.bits.blockAddr, 0.U((32 - bABits).W))
+  io.TLBReq.bits.asid := io.miss2mem.bits.asid
+  io.miss2mem.ready := io.TLBReq.ready && a_source_reg.io.enq.ready
+
+  a_source_reg.io.enq.valid := io.TLBReq.fire
+  a_source_reg.io.enq.bits.instrId := io.miss2mem.bits.instrId
+  a_source_reg.io.enq.bits.spike_info.foreach { left =>
+    left.pc := 0.U
+    left.vaddr := io.miss2mem.bits.blockAddr
+  }
+
+  a_source_reg.io.deq.ready := io.memReq.ready && io.TLBRsp.valid
+  io.TLBRsp.ready := io.memReq.ready && a_source_reg.io.deq.valid
+  io.memReq.bits.a_addr := io.TLBRsp.bits.paddr
+  io.memReq.bits.a_source := a_source_reg.io.deq.bits.instrId
+  io.memReq.valid := io.TLBRsp.valid && a_source_reg.io.deq.valid
+  io.memReq.bits.spike_info.foreach(_ := a_source_reg.io.deq.bits.spike_info.getOrElse(0.U))
+}
+
 class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) extends ICacheModule{
   val io = IO(new ICacheExtInf(SV))
 
@@ -90,6 +128,7 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
     singlePort = false
   ))
 
+  // TODO: need to deal with MSHR. Clear it or wait for it?
   tagAccess.io.invalidate := io.invalidate
 
   //val mshrMissReq_Q = Module(new Queue(new MSHRmissReq(bABits,tIBits,WIdBits),1,pipe=true,flow=true))
@@ -117,14 +156,17 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
   val wayidx_hit_st1 = Wire(UInt(WayIdxBits.W))
   wayidx_hit_st1 := OHToUInt(tagAccess.io.waymaskHit_st1)
   val waymask_replace_st0 = tagAccess.io.waymaskReplacement
-  val warpid_st1 = RegEnable(io.coreReq.bits.warpid, io.coreReq.ready)
-  val mask_st1 = RegEnable(io.coreReq.bits.mask, io.coreReq.ready)
+  // Keep response metadata aligned with coreReqFire_st1/st2. `ready` is
+  // currently always asserted, so using it as the enable samples invalid
+  // request bits during bubbles and can replay a miss at an unrelated PC.
+  val warpid_st1 = RegEnable(io.coreReq.bits.warpid, io.coreReq.fire)
+  val mask_st1 = RegEnable(io.coreReq.bits.mask, io.coreReq.fire)
   val warpid_st2 = RegNext(warpid_st1)
   val mask_st2 = RegNext(mask_st1)
-  val addr_st1 = RegEnable(io.coreReq.bits.addr, io.coreReq.ready)
+  val addr_st1 = RegEnable(io.coreReq.bits.addr, io.coreReq.fire)
   val addr_st2 = RegNext(addr_st1)
   if(MMU_ENABLED){
-    val ASID_st2 = RegEnable(io.coreReq.bits.asid.get, io.coreReq.ready)
+    val ASID_st2 = RegEnable(io.coreReq.bits.asid.get, io.coreReq.fire)
     val pipeReqAsid_st1 = RegEnable(io.coreReq.bits.asid.get, 0.U(io.coreReq.bits.asid.get.getWidth.W), io.coreReq.fire)
     tagAccess.io.r_asid.get.req.valid := io.coreReq.fire && !ShouldFlushCoreRsp_st0
     tagAccess.io.r_asid.get.req.bits.setIdx := get_setIdx(io.coreReq.bits.addr)
@@ -225,24 +267,19 @@ class InstructionCache(SV: Option[mmu.SVParam] = None)(implicit p: Parameters) e
  // io.memReq.bits.a_addr := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
  // io.memReq.bits.a_source := mshrAccess.io.miss2mem.bits.instrId
   if(MMU_ENABLED){
-    io.TLBReq.get.valid := mshrAccess.io.miss2mem.valid
-    io.TLBReq.get.bits.vaddr := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
-    io.TLBReq.get.bits.asid := mshrAccess.io.miss2mem.bits.ASID.get
-    mshrAccess.io.miss2mem.ready := io.TLBReq.get.ready
-    val a_source_reg = Module(new Queue(new ASourceRegBundle(SV),1,true,false))
-    a_source_reg.io.enq.valid := io.TLBReq.get.fire
-    a_source_reg.io.enq.bits.instrId := mshrAccess.io.miss2mem.bits.instrId
-    a_source_reg.io.enq.bits.spike_info.foreach{ left =>
-      left.pc := 0.U
-      left.vaddr := mshrAccess.io.miss2mem.bits.blockAddr
-    }
-    a_source_reg.io.deq.ready := io.memReq.ready && io.TLBRsp.get.valid
-    io.TLBRsp.get.ready := io.memReq.ready
-    io.memReq.bits.a_addr.get := io.TLBRsp.get.bits.paddr
-    io.memReq.bits.a_source := a_source_reg.io.deq.bits.instrId
-    io.memReq.valid := io.TLBRsp.get.valid && a_source_reg.io.deq.valid
-    io.memReq.bits.spike_info.foreach( _ := a_source_reg.io.deq.bits.spike_info.getOrElse(0.U) )
-
+    val tlbBridge = Module(new ICacheTlbHandshakeBridge(SV))
+    tlbBridge.io.miss2mem.valid := mshrAccess.io.miss2mem.valid
+    tlbBridge.io.miss2mem.bits.blockAddr := mshrAccess.io.miss2mem.bits.blockAddr
+    tlbBridge.io.miss2mem.bits.instrId := mshrAccess.io.miss2mem.bits.instrId
+    tlbBridge.io.miss2mem.bits.asid := mshrAccess.io.miss2mem.bits.ASID.get
+    mshrAccess.io.miss2mem.ready := tlbBridge.io.miss2mem.ready
+    io.TLBReq.get <> tlbBridge.io.TLBReq
+    tlbBridge.io.TLBRsp <> io.TLBRsp.get
+    io.memReq.valid := tlbBridge.io.memReq.valid
+    io.memReq.bits.a_addr.get := tlbBridge.io.memReq.bits.a_addr
+    io.memReq.bits.a_source := tlbBridge.io.memReq.bits.a_source
+    io.memReq.bits.spike_info.foreach(_ := tlbBridge.io.memReq.bits.spike_info.getOrElse(0.U))
+    tlbBridge.io.memReq.ready := io.memReq.ready
   } else {
     mshrAccess.io.miss2mem.ready := io.memReq.ready
     io.memReq.bits.a_addr.get := Cat(mshrAccess.io.miss2mem.bits.blockAddr,0.U((32-bABits).W))
