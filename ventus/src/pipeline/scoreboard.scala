@@ -117,7 +117,17 @@ class Scoreboard extends Module{
   OpColRegX.set(io.op_colX_in_fire, 0.U)
   OpColRegX.clear(io.op_colX_out_fire, 0.U)
   fenceReg.set(io.if_fire & io.if_ctrl.fence,0.U)
-  fenceReg.clear(io.fence_end,0.U)
+  // fence_end (LSU shiftBoard empty) is also asserted before the fence has
+  // entered the LSU; only clear after the LSU was seen busy for this fence,
+  // otherwise a following load could pass the fence while it is still in
+  // the operand collector and read a line the flush has not invalidated yet.
+  val fenceBusySeen = RegInit(false.B)
+  when(io.if_fire & io.if_ctrl.fence){
+    fenceBusySeen := false.B
+  }.elsewhen(!io.fence_end){
+    fenceBusySeen := true.B
+  }
+  fenceReg.clear(io.fence_end & fenceBusySeen,0.U)
   val read1=MuxLookup(io.ibuffer_if_ctrl.sel_alu1,false.B)(Array(A1_RS1->scalarReg.read(io.ibuffer_if_ctrl.reg_idx1),A1_VRS1->vectorReg.read(io.ibuffer_if_ctrl.reg_idx1)))
   val read2=MuxLookup(io.ibuffer_if_ctrl.sel_alu2,false.B)(Array(A2_RS2->scalarReg.read(io.ibuffer_if_ctrl.reg_idx2),A2_VRS2->vectorReg.read(io.ibuffer_if_ctrl.reg_idx2)))
   val read3=MuxLookup(io.ibuffer_if_ctrl.sel_alu3,false.B)(Array(A3_VRS3->vectorReg.read(io.ibuffer_if_ctrl.reg_idx3),
