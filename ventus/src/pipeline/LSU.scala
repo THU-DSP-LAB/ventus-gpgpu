@@ -310,7 +310,7 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
     }
     is (s_save){
       when(reg_save.ctrl.mem_cmd.orR){ // read or write
-        when(all_shared && !is_flush){ // shared memory
+        when(all_shared && !is_flush && !reg_save.ctrl.fence){ // shared memory (fence always goes to DCache flush)
           when(io.to_mshr.fire){state := s_shared}.otherwise{state := s_save}
         }.otherwise{ // dcache
             when(io.to_mshr.fire) {
@@ -441,7 +441,7 @@ class AddrCalculate(val sharedmemory_maxsize: UInt = 4096.U(32.W)) extends Modul
     when(!reg_save.ctrl.isvec) {
       when(reg_save.ctrl.mem_cmd === IDecode.M_XRD) {
         printf(common_prefix + p"lsu.r x ${reg_save.ctrl.reg_idxw} op ${reg_save.ctrl.mop} @ ${Hexadecimal(reg_save.in1(0))}+${Hexadecimal(reg_save.in2(0))}\n")
-      } .elsewhen(reg_save.ctrl.mem_cmd === IDecode.M_XWR) {
+      } .elsewhen(reg_save.ctrl.mem_cmd === IDecode.M_XWR && !reg_save.ctrl.fence) {
         printf(common_prefix + p"lsu.w x ${reg_save.ctrl.reg_idx2} op ${reg_save.ctrl.mop} ${Hexadecimal(reg_save.in3(0))} @ ${Hexadecimal(reg_save.in1(0))}+${Hexadecimal(reg_save.in2(0))}\n")
       }
     } .otherwise {

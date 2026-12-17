@@ -188,7 +188,10 @@ object IDecodeLUT_IMF{
     CSRRCI-> List(N,N,N,B_N,N,N,CSR.C,N,A3_X,A2_X,A1_IMM,IMM_Z,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
     CSRRSV-> List(N,N,N,B_N,N,N,CSR.S,N,A3_X,A2_X,A1_RS1,IMM_X,MEM_X,FN_ADD,N,M_X,N,N,N,N,N,N,Y,N,N,N,N),
 
-    FENCE->  List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_X,A1_X,IMM_I,MEM_X,FN_ADD,N,M_X,N,Y,N,N,N,N,Y,N,N,N,N),
+    // FENCE is a write-class memory op (M_XWR) so it routes to LSUexe, allocates an MSHR
+    // entry whose tag.isWrite lets LSU2WB consume the flush response, and reaches the
+    // AddrCalculate fence handler (opcode 3). wxd=N: FENCE must not write x[rd].
+    FENCE->  List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_X,A1_X,IMM_I,MEM_X,FN_ADD,N,M_XWR,N,Y,N,N,N,N,N,N,N,N,N),
     LW->     List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_IMM,A1_RS1,IMM_I,MEM_W,FN_ADD,N,M_XRD,N,N,N,N,N,N,Y,N,N,N,N),
     LH->     List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_IMM,A1_RS1,IMM_I,MEM_H,FN_ADD,N,M_XRD,N,N,N,N,N,N,Y,N,N,N,N),
     LB->     List(N,N,N,B_N,N,N,CSR.N,N,A3_X,A2_IMM,A1_RS1,IMM_I,MEM_B,FN_ADD,N,M_XRD,N,N,N,N,N,N,Y,N,N,N,N),
