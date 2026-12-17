@@ -144,9 +144,19 @@ class warp_scheduler extends Module{
       warp_bar_exp(new_wg_id) := (1.U << new_wg_wf_count).asUInt - 1.U  // init to 1 for all future wfs in wg
     }
   }
+  // An exited warp is no longer an expected barrier participant: drop it
+  // from warp_bar_exp and release any warps already waiting at the barrier
+  // if it was the only one they were waiting for (issue #178).
+  val bar_exp_after_end = warp_bar_exp(end_wg_id) & (~(1.U<<end_wf_id)).asUInt
+  val bar_release_on_end = warp_end && warp_bar_cur(end_wg_id).orR &&
+    (warp_bar_cur(end_wg_id) === bar_exp_after_end)
   when(warp_end){
-//    warp_bar_exp(end_wg_id):=warp_bar_exp(end_wg_id) & (~(1.U<<io.warpRsp.bits.wid)).asUInt
+    warp_bar_exp(end_wg_id):=bar_exp_after_end
     warp_bar_belong(end_wg_id):=warp_bar_belong(end_wg_id) & (~(1.U<<warp_end_id)).asUInt
+    when(bar_release_on_end){
+      warp_bar_cur(end_wg_id):=0.U
+      warp_bar_data:=warp_bar_data & (~warp_bar_belong(end_wg_id)).asUInt
+    }
   }
   warp_bar_lock:=warp_bar_belong.map(x=>x.orR)
   when(io.warp_control.fire&(!io.warp_control.bits.ctrl.simt_stack_op)){ //means barrrier
